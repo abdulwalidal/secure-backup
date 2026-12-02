@@ -690,3 +690,32 @@ fn test_create_local_backup_with_options_respects_exclusions() {
     let _ = fs::remove_dir_all(&test_dir);
     let _ = fs::remove_dir_all(&backup_res.target_directory);
 }
+
+// ---- Regression tests for QA findings ----
+
+fn fresh_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_backup_of_folder_with_double_dot_can_be_deleted() {
+    use crate::backup::delete_local_backup;
+    let parent = fresh_dir("sb_qa_dotdot_parent");
+    let src = parent.join("my..notes");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"a").unwrap();
+    let res = create_local_backup(&src, None).unwrap();
+    assert!(delete_local_backup(&res.backup_id).is_ok());
+    assert!(!std::path::Path::new(&res.target_directory).exists());
+
+    // Legacy IDs that embed ".." inside a name are deletable too; traversal is not.
+    let legacy_id = "20250101_000000_my..notes";
+    let legacy_dir = crate::backup::get_backups_dir().join(legacy_id);
+    fs::create_dir_all(&legacy_dir).unwrap();
+    assert!(delete_local_backup(legacy_id).is_ok());
+    assert!(delete_local_backup("..").is_err());
+    let _ = fs::remove_dir_all(&parent);
+}
