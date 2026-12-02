@@ -401,16 +401,8 @@ fn get_manifest_from_db(
 /// 2. Deletes the snapshot directory from disk (~/.local/share/secure-backup/backups/<backup_id>).
 /// 3. Cascades deletion in SQLite to remove snapshots and snapshot_files records.
 pub fn delete_local_backup(backup_id: &str) -> io::Result<bool> {
-    if backup_id.is_empty()
-        || backup_id.contains("..")
-        || backup_id.contains('/')
-        || backup_id.contains('\\')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid backup ID format: Path traversal characters are not permitted.",
-        ));
-    }
+    crate::security::validate_snapshot_id(backup_id)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
     let backups_base = get_backups_dir();
     let snapshot_dir = backups_base.join(backup_id);
