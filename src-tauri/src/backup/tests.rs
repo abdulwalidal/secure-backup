@@ -719,3 +719,12 @@ fn test_backup_of_folder_with_double_dot_can_be_deleted() {
     assert!(delete_local_backup("..").is_err());
     let _ = fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn test_blank_passphrase_is_rejected_not_plaintext() {
+    let dir = fresh_dir("sb_qa_blank_passphrase");
+    fs::write(dir.join("secret.txt"), b"top secret").unwrap();
+    let res = create_local_backup(&dir, Some("   "));
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    let _ = fs::remove_dir_all(&dir);
+}
