@@ -1,9 +1,11 @@
-use crate::encryption::{derive_key, encrypt_file, generate_salt};
+use crate::encryption::{derive_key, encrypt_stream_v2, generate_salt, DEFAULT_CHUNK_SIZE};
 use crate::hashing::hash_file;
-use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions};
+use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions, SkippedEntry};
 use chrono::Utc;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
@@ -46,83 +48,267 @@ pub fn get_backups_dir() -> PathBuf {
     }
 }
 
-/// Recursively scans a source directory with configurable exclusion options,
-/// pruning excluded subtrees immediately from recursion to eliminate redundant I/O and hashing.
+/// Decides which entries the scanner skips: built-in bloat directories plus user patterns.
+///
+/// User patterns are globs (`*.log`, `build`, `docs/**/*.pdf`). A pattern without `/` is
+/// matched against each entry's name at any depth; a pattern with `/` is matched against the
+/// path relative to the backup source. A trailing `/` is ignored.
+pub struct ExclusionFilter {
+    exclude_common: bool,
+    name_globs: GlobSet,
+    path_globs: GlobSet,
+}
+
+impl ExclusionFilter {
+    pub fn is_excluded(&self, rel_path: &Path, name: &str, is_dir: bool) -> bool {
+        if self.exclude_common {
+            if is_dir && DEFAULT_EXCLUDED_DIRS.contains(&name) {
+                return true;
+            }
+            if !is_dir && DEFAULT_EXCLUDED_FILES.contains(&name) {
+                return true;
+            }
+        }
+        if self.name_globs.is_match(name) {
+            return true;
+        }
+        if !self.path_globs.is_empty() {
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if self.path_globs.is_match(rel.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn build_exclusion_filter(options: Option<&ScanOptions>) -> Result<ExclusionFilter, String> {
+    let exclude_common = options.map(|o| o.exclude_common).unwrap_or(false);
+    let mut names = GlobSetBuilder::new();
+    let mut paths = GlobSetBuilder::new();
+
+    for raw in options
+        .map(|o| o.custom_exclusions.as_slice())
+        .unwrap_or(&[])
+    {
+        let pattern = raw.trim().trim_end_matches(['/', '\\']);
+        if pattern.is_empty() {
+            continue;
+        }
+        let pattern = pattern.replace('\\', "/");
+        let glob = GlobBuilder::new(&pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| format!("Invalid exclusion pattern '{}': {}", raw, e))?;
+        if pattern.contains('/') {
+            paths.add(glob);
+        } else {
+            names.add(glob);
+        }
+    }
+
+    Ok(ExclusionFilter {
+        exclude_common,
+        name_globs: names
+            .build()
+            .map_err(|e| format!("Invalid exclusion patterns: {}", e))?,
+        path_globs: paths
+            .build()
+            .map_err(|e| format!("Invalid exclusion patterns: {}", e))?,
+    })
+}
+
+/// Application-owned directories that must never be backed up into themselves
+/// (the backup vault and the folder holding the SQLite catalog / OAuth tokens).
+fn app_owned_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let backups = get_backups_dir();
+    if let Ok(c) = backups.canonicalize() {
+        roots.push(c);
+    }
+    if let Ok(db) = crate::db::get_db_path() {
+        if let Some(parent) = db.parent() {
+            if let Ok(c) = parent.canonicalize() {
+                roots.push(c);
+            }
+        }
+    }
+    roots
+}
+
+/// Everything the scanner found: the files to back up and anything it had to leave out.
+pub struct ScanOutcome {
+    pub files: Vec<FileMetadata>,
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// Walks `source`, applying exclusions. Unreadable entries are reported in `skipped`
+/// instead of aborting the whole scan. When `compute_hashes` is false, `sha256_hash` is left
+/// empty (the backup engine hashes while it writes, which also avoids a scan/write race).
+pub fn scan_entries<P: AsRef<Path>>(
+    source: P,
+    options: Option<&ScanOptions>,
+    compute_hashes: bool,
+) -> Result<ScanOutcome, String> {
+    let source_path = source.as_ref();
+    let filter = build_exclusion_filter(options)?;
+    let canonical_source = source_path
+        .canonicalize()
+        .map_err(|e| format!("Cannot access source directory {:?}: {}", source_path, e))?;
+    let owned_roots: Vec<PathBuf> = app_owned_roots()
+        .into_iter()
+        // Only relevant when the vault lives *inside* the source (e.g. backing up $HOME).
+        .filter(|root| root.starts_with(&canonical_source) && root != &canonical_source)
+        .collect();
+
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+
+    let walker = WalkDir::new(source_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.path() == source_path {
+                return true;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(source_path)
+                .unwrap_or(entry.path());
+            if !owned_roots.is_empty() {
+                let abs = canonical_source.join(rel);
+                if owned_roots.iter().any(|root| abs.starts_with(root)) {
+                    return false;
+                }
+            }
+            let name = entry.file_name().to_string_lossy();
+            !filter.is_excluded(rel, &name, entry.file_type().is_dir())
+        });
+
+    for entry in walker {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                let path = err
+                    .path()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                skipped.push(SkippedEntry {
+                    path,
+                    reason: err.to_string(),
+                });
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+
+        let abs_path = entry.path().to_path_buf();
+        let rel_path = match abs_path.strip_prefix(source_path) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => entry.file_name().to_string_lossy().to_string(),
+        };
+
+        let metadata = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                skipped.push(SkippedEntry {
+                    path: rel_path,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let modified_timestamp = metadata
+            .modified()
+            .unwrap_or_else(|_| SystemTime::now())
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let sha256_hash = if compute_hashes {
+            match hash_file(&abs_path) {
+                Ok(h) => h,
+                Err(e) => {
+                    skipped.push(SkippedEntry {
+                        path: rel_path,
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            String::new()
+        };
+
+        files.push(FileMetadata {
+            relative_path: rel_path,
+            absolute_path: abs_path.to_string_lossy().to_string(),
+            size_bytes: metadata.len(),
+            sha256_hash,
+            modified_timestamp,
+            stored_filename: None,
+        });
+    }
+
+    Ok(ScanOutcome { files, skipped })
+}
+
+/// Recursively scans a source directory with configurable exclusion options, hashing every
+/// file. Unreadable files are left out (see `scan_entries` for the skipped list).
 pub fn scan_directory_with_options<P: AsRef<Path>>(
     source: P,
     options: Option<&ScanOptions>,
 ) -> io::Result<Vec<FileMetadata>> {
-    let source_path = source.as_ref();
-    let mut files = Vec::new();
-
-    let exclude_common = options.map(|o| o.exclude_common).unwrap_or(false);
-    let custom_exclusions: Vec<String> = options
-        .map(|o| o.custom_exclusions.clone())
-        .unwrap_or_default();
-
-    for entry in WalkDir::new(source_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            // Never exclude the root scan directory itself
-            if entry.path() == source_path {
-                return true;
-            }
-
-            let file_name = entry.file_name().to_string_lossy();
-
-            if exclude_common {
-                if entry.file_type().is_dir()
-                    && DEFAULT_EXCLUDED_DIRS.iter().any(|d| *d == file_name)
-                {
-                    return false;
-                }
-                if entry.file_type().is_file()
-                    && DEFAULT_EXCLUDED_FILES.iter().any(|f| *f == file_name)
-                {
-                    return false;
-                }
-            }
-
-            !custom_exclusions.iter().any(|ex| ex.as_str() == file_name)
-        })
-        .filter_map(|e| e.ok())
-    {
-        if entry.file_type().is_file() {
-            let abs_path = entry.path().to_path_buf();
-            let rel_path = match abs_path.strip_prefix(source_path) {
-                Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => entry.file_name().to_string_lossy().to_string(),
-            };
-
-            let metadata = entry.metadata()?;
-            let size_bytes = metadata.len();
-            let modified_timestamp = metadata
-                .modified()
-                .unwrap_or_else(|_| SystemTime::now())
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let sha256_hash = hash_file(&abs_path)?;
-
-            files.push(FileMetadata {
-                relative_path: rel_path,
-                absolute_path: abs_path.to_string_lossy().to_string(),
-                size_bytes,
-                sha256_hash,
-                modified_timestamp,
-                stored_filename: None,
-            });
-        }
-    }
-
-    Ok(files)
+    scan_entries(source, options, true)
+        .map(|o| o.files)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
 /// Recursively scans a source directory, computing file metadata and SHA-256 hashes.
 pub fn scan_directory<P: AsRef<Path>>(source: P) -> io::Result<Vec<FileMetadata>> {
     scan_directory_with_options(source, None)
+}
+
+/// Turns a folder name into a safe snapshot-ID fragment (ASCII letters, digits, `-`, `_`).
+pub fn sanitize_id_fragment(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "backup".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Copies `src` to `dest`, hashing the bytes actually written.
+fn copy_and_hash(src: &Path, dest: &Path) -> io::Result<(String, u64)> {
+    let mut reader = BufReader::new(File::open(src)?);
+    let mut writer = BufWriter::new(File::create(dest)?);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    writer.flush()?;
+    Ok((format!("{:x}", hasher.finalize()), total))
 }
 
 /// Creates a structured local backup for the given source directory.
@@ -150,19 +336,42 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         ));
     }
 
+    // A passphrase that is present but blank is a mistake, never a request for plaintext.
+    if let Some(pw) = passphrase {
+        if pw.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Passphrase cannot be blank. Enter a passphrase or turn encryption off.",
+            ));
+        }
+    }
+    let is_encrypted = passphrase.is_some();
+
+    if let Ok(canonical_source) = source_path.canonicalize() {
+        if app_owned_roots()
+            .iter()
+            .any(|root| canonical_source.starts_with(root))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot back up Secure Backup's own vault or data folder.",
+            ));
+        }
+    }
+
     let source_name = source_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "backup".to_string());
 
-    // 1. Scan and hash all files with scan options applied
-    let mut files = scan_directory_with_options(source_path, scan_options)?;
-    let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
-    let total_files = files.len();
+    // 1. Scan (hashing happens while writing, below)
+    let scan = scan_entries(source_path, scan_options, false)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut files = scan.files;
+    let mut skipped = scan.skipped;
 
-    let is_encrypted = passphrase.is_some() && !passphrase.unwrap().trim().is_empty();
-
-    // 2. Prepare backup snapshot folder
+    // 2. Prepare a fresh, uniquely named snapshot folder
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let backup_id = if is_encrypted {
         format!(
             "{}_{}",
@@ -170,23 +379,69 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
             uuid::Uuid::new_v4()
         )
     } else {
-        format!("{}_{}", Utc::now().format("%Y%m%d_%H%M%S"), source_name)
+        format!(
+            "{}_{}_{}",
+            Utc::now().format("%Y%m%d_%H%M%S"),
+            sanitize_id_fragment(&source_name),
+            short_id
+        )
     };
     let backups_base = get_backups_dir();
     fs::create_dir_all(&backups_base)?;
     crate::security::protect_directory(&backups_base)?;
 
     let snapshot_dir = backups_base.join(&backup_id);
+    fs::create_dir(&snapshot_dir)?; // fails if it already exists: never merge snapshots
+    let result = write_snapshot(
+        &snapshot_dir,
+        &backup_id,
+        source_path,
+        source_name,
+        passphrase,
+        &mut files,
+        &mut skipped,
+    );
+
+    let manifest = match result {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&snapshot_dir);
+            return Err(e);
+        }
+    };
+
+    Ok(BackupResult {
+        backup_id,
+        manifest,
+        target_directory: snapshot_dir.to_string_lossy().to_string(),
+        is_encrypted,
+        elapsed_millis: start_time.elapsed().as_millis(),
+        skipped,
+    })
+}
+
+/// Writes data files, manifest and catalog entry into an already-created snapshot folder.
+/// On error the caller removes the folder, so no half-written snapshot is left behind.
+fn write_snapshot(
+    snapshot_dir: &Path,
+    backup_id: &str,
+    source_path: &Path,
+    source_name: String,
+    passphrase: Option<&str>,
+    files: &mut Vec<FileMetadata>,
+    skipped: &mut Vec<SkippedEntry>,
+) -> io::Result<BackupManifest> {
+    let is_encrypted = passphrase.is_some();
     let snapshot_data_dir = snapshot_dir.join("data");
     fs::create_dir_all(&snapshot_data_dir)?;
-    crate::security::protect_directory(&snapshot_dir)?;
+    crate::security::protect_directory(snapshot_dir)?;
     crate::security::protect_directory(&snapshot_data_dir)?;
 
     let mut salt_hex = None;
     let mut encryption_algorithm = None;
+    let mut kept: Vec<FileMetadata> = Vec::with_capacity(files.len());
 
-    if is_encrypted {
-        let pw = passphrase.unwrap();
+    if let Some(pw) = passphrase {
         let salt = generate_salt();
         let mut key =
             derive_key(pw, &salt).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -194,14 +449,32 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         salt_hex = Some(hex::encode(salt));
         encryption_algorithm = Some("AES-256-GCM / Argon2id".to_string());
 
-        // 3. Encrypt each file into an opaque <UUIDv4>.enc flat file
+        // 3. Encrypt each file into an opaque <UUIDv4>.enc file (SECBKP02 streaming format)
         let encrypt_res: io::Result<()> = (|| {
-            for file_meta in &mut files {
+            for mut file_meta in files.drain(..) {
+                let source_file = match File::open(&file_meta.absolute_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        skipped.push(SkippedEntry {
+                            path: file_meta.relative_path.clone(),
+                            reason: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
                 let stored_name = format!("{}.enc", uuid::Uuid::new_v4());
-                file_meta.stored_filename = Some(stored_name.clone());
                 let dest_path = snapshot_data_dir.join(&stored_name);
-                encrypt_file(&file_meta.absolute_path, &dest_path, &key, &salt)?;
+                let mut reader = BufReader::new(source_file);
+                let mut writer = BufWriter::new(File::create(&dest_path)?);
+                let digest =
+                    encrypt_stream_v2(&mut reader, &mut writer, &key, &salt, DEFAULT_CHUNK_SIZE)
+                        .map_err(io::Error::other)?;
+                drop(writer);
                 crate::security::protect_file(&dest_path)?;
+                file_meta.stored_filename = Some(stored_name);
+                file_meta.sha256_hash = digest.sha256_hex;
+                file_meta.size_bytes = digest.plaintext_len;
+                kept.push(file_meta);
             }
             Ok(())
         })();
@@ -209,73 +482,71 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         key.zeroize();
         encrypt_res?;
     } else {
-        // Plaintext copy
-        for file_meta in &files {
+        // Plaintext copy, preserving the folder structure
+        for mut file_meta in files.drain(..) {
             let dest_path = snapshot_data_dir.join(&file_meta.relative_path);
-
             if let Some(parent) = dest_path.parent() {
                 fs::create_dir_all(parent)?;
                 crate::security::protect_directory(parent)?;
             }
-
-            fs::copy(&file_meta.absolute_path, &dest_path)?;
+            if let Err(e) = File::open(&file_meta.absolute_path) {
+                skipped.push(SkippedEntry {
+                    path: file_meta.relative_path.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+            let (hash, len) = copy_and_hash(Path::new(&file_meta.absolute_path), &dest_path)?;
             crate::security::protect_file(&dest_path)?;
+            file_meta.sha256_hash = hash;
+            file_meta.size_bytes = len;
+            kept.push(file_meta);
         }
     }
 
+    let total_size_bytes: u64 = kept.iter().map(|f| f.size_bytes).sum();
+
     // 4. Construct and save the BackupManifest
     let manifest = BackupManifest {
-        id: backup_id.clone(),
+        id: backup_id.to_string(),
         source_path: source_path.to_string_lossy().to_string(),
         source_name,
         created_at: Utc::now(),
-        total_files,
+        total_files: kept.len(),
         total_size_bytes,
         is_encrypted,
         encryption_algorithm,
         salt_hex,
-        files,
-        manifest_version: if is_encrypted { Some(2) } else { Some(1) },
+        files: kept,
+        manifest_version: if is_encrypted { Some(3) } else { Some(2) },
     };
 
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    if is_encrypted {
-        // Encrypt manifest with SECBKP01 format and save as manifest.json.enc
-        let pw = passphrase.unwrap();
+    if let Some(pw) = passphrase {
         let enc_manifest_bytes = crate::encryption::encrypt_archive_payload_with_passphrase(
             manifest_json.as_bytes(),
             pw,
         )
         .map_err(io::Error::other)?;
-
         let enc_manifest_path = snapshot_dir.join("manifest.json.enc");
         let mut enc_manifest_file = File::create(&enc_manifest_path)?;
         enc_manifest_file.write_all(&enc_manifest_bytes)?;
         crate::security::protect_file(&enc_manifest_path)?;
     } else {
-        // Save plaintext manifest.json for unencrypted backups
         let manifest_path = snapshot_dir.join("manifest.json");
         let mut manifest_file = File::create(&manifest_path)?;
         manifest_file.write_all(manifest_json.as_bytes())?;
         crate::security::protect_file(&manifest_path)?;
     }
 
-    // 5. Persist snapshot records in local SQLite database
-    if let Ok(mut conn) = crate::db::get_connection() {
-        let _ = crate::db::insert_snapshot(&mut conn, &manifest, "completed");
-    }
+    // 5. Persist snapshot records in the local SQLite catalog. A snapshot the catalog does not
+    //    know about cannot be synced or restored from history, so this is not optional.
+    let mut conn = crate::db::get_connection().map_err(io::Error::other)?;
+    crate::db::insert_snapshot(&mut conn, &manifest, "completed").map_err(io::Error::other)?;
 
-    let elapsed_millis = start_time.elapsed().as_millis();
-
-    Ok(BackupResult {
-        backup_id,
-        manifest,
-        target_directory: snapshot_dir.to_string_lossy().to_string(),
-        is_encrypted,
-        elapsed_millis,
-    })
+    Ok(manifest)
 }
 
 /// Reads all saved backup manifests from the local backup directory or SQLite catalog.
@@ -401,16 +672,8 @@ fn get_manifest_from_db(
 /// 2. Deletes the snapshot directory from disk (~/.local/share/secure-backup/backups/<backup_id>).
 /// 3. Cascades deletion in SQLite to remove snapshots and snapshot_files records.
 pub fn delete_local_backup(backup_id: &str) -> io::Result<bool> {
-    if backup_id.is_empty()
-        || backup_id.contains("..")
-        || backup_id.contains('/')
-        || backup_id.contains('\\')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid backup ID format: Path traversal characters are not permitted.",
-        ));
-    }
+    crate::security::validate_snapshot_id(backup_id)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
     let backups_base = get_backups_dir();
     let snapshot_dir = backups_base.join(backup_id);

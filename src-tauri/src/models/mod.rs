@@ -35,6 +35,15 @@ pub struct BackupResult {
     pub target_directory: String,
     pub is_encrypted: bool,
     pub elapsed_millis: u128,
+    /// Files or folders that could not be read and were left out of the snapshot.
+    #[serde(default)]
+    pub skipped: Vec<SkippedEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedEntry {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
