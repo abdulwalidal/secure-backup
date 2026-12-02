@@ -10,7 +10,12 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { tauriApi, formatBytes } from "../../services/tauri";
-import type { DatabaseSnapshot, RestoreResult, PassphraseVerificationResult } from "../../types";
+import type {
+  DatabaseSnapshot,
+  RestoreResult,
+  PassphraseVerificationResult,
+  ConflictPolicy,
+} from "../../types";
 import { useToast } from "../common/Toast";
 
 interface RestoreViewProps {
@@ -31,9 +36,7 @@ export const RestoreView: React.FC<RestoreViewProps> = ({
   const [destinationPath, setDestinationPath] = useState<string>("");
   const [passphrase, setPassphrase] = useState<string>("");
   const [showPassphrase, setShowPassphrase] = useState(false);
-  const [conflictPolicy, setConflictPolicy] = useState<"overwrite" | "skip" | "rename">(
-    "overwrite"
-  );
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>("skip");
 
   // Passphrase verification state
   const [isVerifying, setIsVerifying] = useState(false);
@@ -112,6 +115,14 @@ export const RestoreView: React.FC<RestoreViewProps> = ({
     if (selectedSnapshot?.is_encrypted && !passphrase) {
       error("Validation", "Please enter the decryption passphrase.");
       return;
+    }
+
+    if (conflictPolicy === "overwrite") {
+      const confirmed = await tauriApi.confirm(
+        `Files in "${destinationPath}" with the same name as files in this backup will be replaced by the backed-up version. This cannot be undone.\n\nContinue?`,
+        "Overwrite existing files?"
+      );
+      if (!confirmed) return;
     }
 
     setIsRestoring(true);
@@ -238,18 +249,27 @@ export const RestoreView: React.FC<RestoreViewProps> = ({
                 File Collision Policy
               </label>
               <div className="grid grid-cols-3 gap-2">
-                {(["overwrite", "skip", "rename"] as const).map((policy) => (
+                {(
+                  [
+                    { id: "skip", label: "Skip", hint: "Keep existing files" },
+                    { id: "rename", label: "Keep Both", hint: "Restore as “name (restored 1)”" },
+                    { id: "overwrite", label: "Overwrite", hint: "Replace existing files" },
+                  ] as const
+                ).map((policy) => (
                   <button
-                    key={policy}
+                    key={policy.id}
                     type="button"
-                    onClick={() => setConflictPolicy(policy)}
-                    className={`py-2 px-3 rounded-xl text-xs font-medium border capitalize transition-all cursor-pointer ${
-                      conflictPolicy === policy
-                        ? "bg-blue-600/20 border-blue-500/50 text-blue-300 font-semibold"
+                    onClick={() => setConflictPolicy(policy.id)}
+                    className={`py-2 px-3 rounded-xl text-xs font-medium border transition-all cursor-pointer text-left ${
+                      conflictPolicy === policy.id
+                        ? policy.id === "overwrite"
+                          ? "bg-rose-600/15 border-rose-500/50 text-rose-300 font-semibold"
+                          : "bg-blue-600/20 border-blue-500/50 text-blue-300 font-semibold"
                         : "bg-zinc-950/60 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    {policy}
+                    <div>{policy.label}</div>
+                    <div className="text-[10px] font-normal opacity-70 mt-0.5">{policy.hint}</div>
                   </button>
                 ))}
               </div>
@@ -408,8 +428,20 @@ export const RestoreView: React.FC<RestoreViewProps> = ({
                 key={idx}
                 className="flex items-center justify-between p-2 rounded-lg bg-zinc-900/60 text-xs border border-zinc-800/40"
               >
-                <div className="font-mono text-zinc-300 truncate max-w-lg">
-                  {item.relative_path}
+                <div className="min-w-0">
+                  <div className="font-mono text-zinc-300 truncate max-w-lg">
+                    {item.relative_path}
+                  </div>
+                  {item.restored_as && (
+                    <div className="text-[10px] text-blue-400 truncate max-w-lg">
+                      Saved as {item.restored_as}
+                    </div>
+                  )}
+                  {item.status === "failed" && item.error && (
+                    <div className="text-[10px] text-rose-400 truncate max-w-lg" title={item.error}>
+                      {item.error}
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-3 shrink-0">
                   <span className="font-mono text-zinc-500 text-[11px]">

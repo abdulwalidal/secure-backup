@@ -1180,3 +1180,36 @@ fn test_restore_rejects_snapshot_id_outside_vault() {
     }
     let _ = fs::remove_dir_all(&dest);
 }
+
+#[test]
+fn test_rename_policy_is_accepted_and_keeps_both_files() {
+    use std::str::FromStr;
+    assert_eq!(
+        ConflictPolicy::from_str("rename").unwrap(),
+        ConflictPolicy::Rename
+    );
+
+    let src = qa_dir("sb_qa_rename_src");
+    fs::write(src.join("notes.txt"), b"from backup").unwrap();
+    let backup = crate::backup::create_local_backup(&src, Some("rename-pw")).unwrap();
+
+    let dest = qa_dir("sb_qa_rename_dest");
+    fs::write(dest.join("notes.txt"), b"local edits").unwrap();
+    let opts = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: Some("rename-pw"),
+        conflict_policy: ConflictPolicy::Rename,
+    };
+    let res = restore_local_snapshot(&backup.backup_id, &opts).unwrap();
+    assert_eq!(res.files_restored, 1);
+    assert_eq!(fs::read(dest.join("notes.txt")).unwrap(), b"local edits");
+    assert_eq!(
+        fs::read(dest.join("notes (restored 1).txt")).unwrap(),
+        b"from backup"
+    );
+    assert!(res.items[0].restored_as.is_some());
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&dest);
+    let _ = fs::remove_dir_all(&backup.target_directory);
+}

@@ -22,6 +22,8 @@ pub enum ConflictPolicy {
     Skip,
     Overwrite,
     Fail,
+    /// Keep the existing file and restore alongside it as `name (restored N).ext`.
+    Rename,
 }
 
 impl std::str::FromStr for ConflictPolicy {
@@ -32,8 +34,9 @@ impl std::str::FromStr for ConflictPolicy {
             "skip" => Ok(ConflictPolicy::Skip),
             "overwrite" => Ok(ConflictPolicy::Overwrite),
             "fail" | "cancel" => Ok(ConflictPolicy::Fail),
+            "rename" | "keep_both" => Ok(ConflictPolicy::Rename),
             other => Err(format!(
-                "Invalid conflict policy '{}'. Valid options: 'skip', 'overwrite', 'fail'.",
+                "Invalid conflict policy '{}'. Valid options: 'skip', 'overwrite', 'rename', 'fail'.",
                 other
             )),
         }
@@ -68,6 +71,9 @@ pub struct RestoreFileItem {
     pub status: String, // "restored", "skipped", "failed"
     pub size_bytes: u64,
     pub error: Option<String>,
+    /// Full path the file was written to when the Rename policy chose a new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_as: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,9 +254,61 @@ impl From<([u8; SALT_LEN], String, [u8; 32])> for CachedKey {
     }
 }
 
-enum FileRestoreOutcome {
-    Restored { bytes: u64 },
-    Skipped { reason: String },
+/// Outcome of restoring one file.
+pub enum FileRestoreOutcome {
+    Restored {
+        bytes: u64,
+        /// Set when the Rename policy wrote the file under a new name.
+        renamed_to: Option<PathBuf>,
+    },
+    Skipped {
+        reason: String,
+    },
+}
+
+/// Picks `name (restored N).ext` next to `path`, for the first N that does not exist yet.
+pub fn next_free_restore_path(path: &Path) -> Result<PathBuf, String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
+    for n in 1..10_000 {
+        let name = match &ext {
+            Some(ext) => format!("{} (restored {}).{}", stem, n, ext),
+            None => format!("{} (restored {})", stem, n),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() && !candidate.is_symlink() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("Could not find a free name to restore {:?}", path))
+}
+
+/// Applies the conflict policy. `Ok(None)` means the file should be skipped.
+fn resolve_conflict(
+    dest_path: &Path,
+    conflict_policy: ConflictPolicy,
+) -> Result<Option<(PathBuf, bool)>, String> {
+    if !dest_path.exists() && !dest_path.is_symlink() {
+        return Ok(Some((dest_path.to_path_buf(), false)));
+    }
+    match conflict_policy {
+        ConflictPolicy::Skip => Ok(None),
+        ConflictPolicy::Fail => Err(format!("Destination file already exists: {:?}", dest_path)),
+        ConflictPolicy::Overwrite => {
+            if dest_path.is_dir() {
+                return Err(format!(
+                    "A folder already exists where a file should be restored: {:?}",
+                    dest_path
+                ));
+            }
+            Ok(Some((dest_path.to_path_buf(), false)))
+        }
+        ConflictPolicy::Rename => Ok(Some((next_free_restore_path(dest_path)?, true))),
+    }
 }
 
 /// Restores a single file payload to the destination path according to conflict policy,
@@ -269,21 +327,15 @@ fn restore_single_payload(
     passphrase: Option<&str>,
 ) -> Result<FileRestoreOutcome, String> {
     // 1. Check existing file according to conflict policy
-    if dest_path.exists() {
-        match conflict_policy {
-            ConflictPolicy::Skip => {
-                return Ok(FileRestoreOutcome::Skipped {
-                    reason: "File already exists in destination".to_string(),
-                });
-            }
-            ConflictPolicy::Fail => {
-                return Err(format!("Destination file already exists: {:?}", dest_path));
-            }
-            ConflictPolicy::Overwrite => {
-                // Proceed with decrypt & verify FIRST before touching existing file
-            }
+    let (target, renamed) = match resolve_conflict(dest_path, conflict_policy)? {
+        Some(t) => t,
+        None => {
+            return Ok(FileRestoreOutcome::Skipped {
+                reason: "File already exists in destination".to_string(),
+            })
         }
-    }
+    };
+    let dest_path: &Path = &target;
 
     // 2. Decrypt or use raw bytes
     let mut plaintext = if is_encrypted {
@@ -354,7 +406,10 @@ fn restore_single_payload(
         format!("Failed to finalize restored file {:?}: {}", dest_path, e)
     })?;
 
-    Ok(FileRestoreOutcome::Restored { bytes: bytes_len })
+    Ok(FileRestoreOutcome::Restored {
+        bytes: bytes_len,
+        renamed_to: renamed.then(|| target.clone()),
+    })
 }
 
 /// Restores a snapshot from the local backup storage directory.
@@ -444,6 +499,7 @@ pub fn restore_local_snapshot(
             Err(e) => {
                 files_failed += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "failed".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -474,6 +530,7 @@ pub fn restore_local_snapshot(
         if let Some(err) = invalid_stored_filename_error {
             files_failed += 1;
             items.push(RestoreFileItem {
+                restored_as: None,
                 relative_path: file_meta.relative_path.clone(),
                 status: "failed".to_string(),
                 size_bytes: file_meta.size_bytes,
@@ -501,6 +558,7 @@ pub fn restore_local_snapshot(
             None => {
                 files_failed += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "failed".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -518,6 +576,7 @@ pub fn restore_local_snapshot(
             Err(e) => {
                 files_failed += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "failed".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -536,10 +595,11 @@ pub fn restore_local_snapshot(
             &mut cached_key,
             options.passphrase,
         ) {
-            Ok(FileRestoreOutcome::Restored { bytes }) => {
+            Ok(FileRestoreOutcome::Restored { bytes, renamed_to }) => {
                 files_restored += 1;
                 total_bytes_restored += bytes;
                 items.push(RestoreFileItem {
+                    restored_as: renamed_to.map(|p| p.to_string_lossy().to_string()),
                     relative_path: file_meta.relative_path.clone(),
                     status: "restored".to_string(),
                     size_bytes: bytes,
@@ -549,6 +609,7 @@ pub fn restore_local_snapshot(
             Ok(FileRestoreOutcome::Skipped { reason }) => {
                 files_skipped += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "skipped".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -558,6 +619,7 @@ pub fn restore_local_snapshot(
             Err(err) => {
                 files_failed += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "failed".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -725,6 +787,7 @@ pub fn restore_cloud_snapshot(
             Err(e) => {
                 files_failed += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "failed".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -739,6 +802,7 @@ pub fn restore_cloud_snapshot(
             if !is_valid_opaque_stored_filename(stored_name) {
                 files_failed += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "failed".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -782,6 +846,7 @@ pub fn restore_cloud_snapshot(
                     None => {
                         files_failed += 1;
                         items.push(RestoreFileItem {
+                            restored_as: None,
                             relative_path: file_meta.relative_path.clone(),
                             status: "failed".to_string(),
                             size_bytes: file_meta.size_bytes,
@@ -803,6 +868,7 @@ pub fn restore_cloud_snapshot(
                 Err(e) => {
                     files_failed += 1;
                     items.push(RestoreFileItem {
+                        restored_as: None,
                         relative_path: file_meta.relative_path.clone(),
                         status: "failed".to_string(),
                         size_bytes: file_meta.size_bytes,
@@ -822,10 +888,11 @@ pub fn restore_cloud_snapshot(
             &mut cached_key,
             options.passphrase,
         ) {
-            Ok(FileRestoreOutcome::Restored { bytes }) => {
+            Ok(FileRestoreOutcome::Restored { bytes, renamed_to }) => {
                 files_restored += 1;
                 total_bytes_restored += bytes;
                 items.push(RestoreFileItem {
+                    restored_as: renamed_to.map(|p| p.to_string_lossy().to_string()),
                     relative_path: file_meta.relative_path.clone(),
                     status: "restored".to_string(),
                     size_bytes: bytes,
@@ -835,6 +902,7 @@ pub fn restore_cloud_snapshot(
             Ok(FileRestoreOutcome::Skipped { reason }) => {
                 files_skipped += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "skipped".to_string(),
                     size_bytes: file_meta.size_bytes,
@@ -844,6 +912,7 @@ pub fn restore_cloud_snapshot(
             Err(err) => {
                 files_failed += 1;
                 items.push(RestoreFileItem {
+                    restored_as: None,
                     relative_path: file_meta.relative_path.clone(),
                     status: "failed".to_string(),
                     size_bytes: file_meta.size_bytes,

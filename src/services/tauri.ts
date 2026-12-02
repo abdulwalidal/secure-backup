@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, ask } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   FolderInfo,
@@ -57,6 +57,15 @@ export const tauriApi = {
       title,
     });
     return (selected as string | null) || null;
+  },
+
+  /** Native yes/no confirmation dialog (window.confirm is not reliable inside Tauri). */
+  async confirm(message: string, title = "Secure Backup"): Promise<boolean> {
+    try {
+      return await ask(message, { title, kind: "warning" });
+    } catch {
+      return window.confirm(message);
+    }
   },
 
   // Reveal in system file explorer
@@ -138,7 +147,7 @@ export const tauriApi = {
       destinationDir: options.destination_path,
       passphrase: options.passphrase || null,
       sourceType: options.source_type,
-      conflictPolicy: options.conflict_policy || "overwrite",
+      conflictPolicy: options.conflict_policy || "skip",
     });
   },
 
