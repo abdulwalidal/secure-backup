@@ -728,3 +728,15 @@ fn test_blank_passphrase_is_rejected_not_plaintext() {
     assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_back_to_back_plaintext_backups_get_unique_ids() {
+    let dir = fresh_dir("sb_qa_unique_ids");
+    fs::write(dir.join("a.txt"), b"a").unwrap();
+    let a = create_local_backup(&dir, None).unwrap();
+    let b = create_local_backup(&dir, None).unwrap();
+    assert_ne!(a.backup_id, b.backup_id);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&a.target_directory);
+    let _ = fs::remove_dir_all(&b.target_directory);
+}

@@ -125,6 +125,26 @@ pub fn scan_directory<P: AsRef<Path>>(source: P) -> io::Result<Vec<FileMetadata>
     scan_directory_with_options(source, None)
 }
 
+/// Turns a folder name into a safe snapshot-ID fragment (ASCII letters, digits, `-`, `_`).
+pub fn sanitize_id_fragment(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "backup".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Creates a structured local backup for the given source directory.
 /// If a passphrase is provided, all files are encrypted using AES-256-GCM with Argon2id.
 pub fn create_local_backup<P: AsRef<Path>>(
@@ -180,7 +200,12 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
             uuid::Uuid::new_v4()
         )
     } else {
-        format!("{}_{}", Utc::now().format("%Y%m%d_%H%M%S"), source_name)
+        format!(
+            "{}_{}_{}",
+            Utc::now().format("%Y%m%d_%H%M%S"),
+            sanitize_id_fragment(&source_name),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        )
     };
     let backups_base = get_backups_dir();
     fs::create_dir_all(&backups_base)?;
@@ -188,6 +213,7 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
 
     let snapshot_dir = backups_base.join(&backup_id);
     let snapshot_data_dir = snapshot_dir.join("data");
+    fs::create_dir(&snapshot_dir)?; // fails if it already exists: never merge snapshots
     fs::create_dir_all(&snapshot_data_dir)?;
     crate::security::protect_directory(&snapshot_dir)?;
     crate::security::protect_directory(&snapshot_data_dir)?;
