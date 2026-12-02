@@ -127,16 +127,36 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
       const path = await tauriApi.selectDirectory("Select Folder to Backup");
       if (!path) return;
       setSelectedPath(path);
-      setIsInspecting(true);
-
-      const infoResult = await tauriApi.inspectFolder(path);
-      setFolderInfo(infoResult);
-      setIsInspecting(false);
     } catch (e: unknown) {
-      setIsInspecting(false);
-      error("Failed to inspect folder", String(e));
+      error("Folder picker failed", String(e));
     }
   };
+
+  // Re-inspect whenever the folder or the exclusion rules change, so the preview
+  // (file count and size) always matches what the backup will actually contain.
+  useEffect(() => {
+    if (!selectedPath) return;
+    let cancelled = false;
+    setIsInspecting(true);
+    tauriApi
+      .inspectFolder(selectedPath, enableDefaultExclusions, [
+        ...selectedPresets,
+        ...customPatterns,
+      ])
+      .then((infoResult) => {
+        if (!cancelled) setFolderInfo(infoResult);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) error("Failed to inspect folder", String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setIsInspecting(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPath, enableDefaultExclusions, selectedPresets, customPatterns]);
 
   // Toggle exclusion presets
   const togglePreset = (pattern: string) => {
@@ -161,11 +181,15 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   };
 
   const handleGeneratePassphrase = () => {
+    // Cryptographically secure generator (Math.random is predictable).
+    // 32 characters from a 64-symbol alphabet = 192 bits of entropy; 256 % 64 == 0, so no bias.
     const chars =
-      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()_+~=";
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
     let generated = "";
-    for (let i = 0; i < 20; i++) {
-      generated += chars.charAt(Math.floor(Math.random() * chars.length));
+    for (const b of bytes) {
+      generated += chars[b % chars.length];
     }
     setPassphrase(generated);
     setConfirmPassphrase(generated);
@@ -208,10 +232,19 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
 
       setBackupResult(res);
       setIsBackingUp(false);
-      success("Backup Complete", `Snapshot ${res.backup_id} created successfully.`);
+      const skippedCount = res.skipped?.length ?? 0;
+      if (skippedCount > 0) {
+        error(
+          "Backup completed with skipped files",
+          `${skippedCount} file(s) could not be read and were left out. See the list below.`
+        );
+      } else {
+        success("Backup Complete", `Snapshot ${res.backup_id} created successfully.`);
+      }
 
-      // Auto-upload to Google Drive if enabled & connected
-      if (autoSyncGoogleDrive && isGoogleDriveConnected) {
+      // Auto-upload to Google Drive if enabled & connected. Unencrypted backups are never
+      // uploaded automatically: that would put readable copies of the files in the cloud.
+      if (autoSyncGoogleDrive && isGoogleDriveConnected && res.is_encrypted) {
         setIsSyncingCloud(true);
         setCloudUploadError(null);
         try {
@@ -243,6 +276,13 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   };
 
   const handleManualSync = async (snapshotId: string) => {
+    if (backupResult && !backupResult.is_encrypted) {
+      const ok = await tauriApi.confirm(
+        "This snapshot is NOT encrypted. Uploading it puts readable copies of your files (and their names) in Google Drive.\n\nUpload anyway?",
+        "Upload unencrypted backup?"
+      );
+      if (!ok) return;
+    }
     setIsSyncingCloud(true);
     setCloudUploadError(null);
     try {
@@ -253,7 +293,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
       setCloudUploadSummary(summary);
       success(
         "Uploaded to Google Drive",
-        `Encrypted snapshot synced to Google Drive (${summary.files_uploaded} files, ${formatBytes(
+        `${backupResult?.is_encrypted === false ? "Snapshot" : "Encrypted snapshot"} synced to Google Drive (${summary.files_uploaded} files, ${formatBytes(
           summary.total_bytes_uploaded
         )}).`
       );
@@ -461,7 +501,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                   <h3 className="text-sm font-semibold text-zinc-100">
                     AES-256 GCM
                   </h3>
-                  <p className="text-xs text-zinc-400">Zero-knowledge cipher</p>
+                  <p className="text-xs text-zinc-400">Client-side encryption</p>
                 </div>
               </div>
               <label className="relative inline-flex items-center cursor-pointer">
@@ -559,7 +599,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
                   Backup will be created unencrypted. Enable AES-256 for maximum
-                  privacy and zero-knowledge protection.
+                  privacy. Unencrypted backups are never uploaded to the cloud automatically.
                 </span>
               </div>
             )}
@@ -601,7 +641,9 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
               </div>
               <p className="text-[11px] text-zinc-400 leading-relaxed">
                 {isGoogleDriveConnected
-                  ? autoSyncGoogleDrive
+                  ? !isEncrypted
+                    ? "Encryption is off, so this backup will NOT be uploaded automatically. You can still upload it manually afterwards."
+                    : autoSyncGoogleDrive
                     ? "Will automatically upload the encrypted snapshot to Google Drive upon completion."
                     : "Automatic upload to Google Drive is disabled."
                   : "Connect your Google Drive in Settings to automatically upload encrypted backups off-site."}
@@ -695,7 +737,9 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
             </div>
 
             <div>
-              <span className="text-zinc-500 block">Encrypted Size</span>
+              <span className="text-zinc-500 block">
+                {backupResult.is_encrypted ? "Encrypted Data" : "Data Size"}
+              </span>
               <span className="font-mono text-zinc-200 font-semibold text-sm mt-0.5 block">
                 {formatBytes(backupResult.manifest.total_size_bytes)}
               </span>
@@ -703,12 +747,36 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
 
             <div>
               <span className="text-zinc-500 block">Cipher Status</span>
-              <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-emerald-400">
+              <span
+                className={`inline-flex items-center gap-1 mt-1 text-[11px] font-medium ${
+                  backupResult.is_encrypted ? "text-emerald-400" : "text-amber-400"
+                }`}
+              >
                 <Lock className="w-3 h-3" />
                 {backupResult.is_encrypted ? "AES-256 (Argon2id)" : "Plaintext"}
               </span>
             </div>
           </div>
+
+          {/* Files that could not be read */}
+          {(backupResult.skipped?.length ?? 0) > 0 && (
+            <div className="p-4 bg-amber-950/30 border border-amber-500/40 rounded-xl space-y-2">
+              <h5 className="text-xs font-semibold text-amber-300 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4" />
+                {backupResult.skipped!.length} item(s) could not be read and are NOT in this backup
+              </h5>
+              <div className="max-h-40 overflow-y-auto space-y-1">
+                {backupResult.skipped!.map((s, i) => (
+                  <div key={i} className="text-[11px] font-mono text-zinc-300 flex justify-between gap-4">
+                    <span className="truncate">{s.path}</span>
+                    <span className="text-zinc-500 truncate shrink-0 max-w-[45%]" title={s.reason}>
+                      {s.reason}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Cloud Sync In-Progress Banner */}
           {isSyncingCloud && (
@@ -719,7 +787,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                 </div>
                 <div>
                   <h5 className="text-xs font-semibold text-indigo-200">
-                    Uploading Encrypted Snapshot to Google Drive...
+                    Uploading {backupResult.is_encrypted ? "Encrypted " : ""}Snapshot to Google Drive...
                   </h5>
                   <p className="text-[11px] text-zinc-400">
                     Sending {backupResult.manifest.total_files} files ({formatBytes(backupResult.manifest.total_size_bytes)}) to "Secure Backup Vault". This may take a moment depending on network speed.
@@ -744,7 +812,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                     ✓ Google Drive Cloud Backup Verified
                   </h5>
                   <p className="text-[11px] text-zinc-400">
-                    All {cloudUploadSummary.files_uploaded} files ({formatBytes(cloudUploadSummary.total_bytes_uploaded)}) and encrypted manifest are securely stored in your Google Drive vault.
+                    All {cloudUploadSummary.files_uploaded} files ({formatBytes(cloudUploadSummary.total_bytes_uploaded)}) and the {backupResult.is_encrypted ? "encrypted " : ""}manifest are stored in your Google Drive vault and their sizes were verified.
                   </p>
                 </div>
               </div>

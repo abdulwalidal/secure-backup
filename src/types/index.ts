@@ -28,12 +28,19 @@ export interface BackupManifest {
   files: FileMetadata[];
 }
 
+export interface SkippedEntry {
+  path: string;
+  reason: string;
+}
+
 export interface BackupResult {
   backup_id: string;
   manifest: BackupManifest;
   target_directory: string;
   is_encrypted: boolean;
   elapsed_millis: number;
+  /** Files or folders that could not be read and were left out of the snapshot. */
+  skipped?: SkippedEntry[];
 }
 
 export interface CommandResult<T> {
@@ -88,6 +95,8 @@ export interface RestoreFileItem {
   status: "restored" | "skipped" | "failed";
   size_bytes: number;
   error?: string;
+  /** Set when the "rename" policy restored the file under a new name. */
+  restored_as?: string;
 }
 
 export interface RestoreResult {
@@ -114,6 +123,8 @@ export interface DatabaseSnapshot {
   encryption_algorithm?: string;
   manifest_path?: string;
   cloud_synced?: boolean;
+  /** "completed" for local snapshots, "cloud_only" for snapshots imported from the cloud. */
+  status?: string;
 }
 
 export interface DatabaseSnapshotFile {
@@ -145,9 +156,12 @@ export interface RestoreOptions {
   snapshot_id: string;
   destination_path: string;
   passphrase?: string;
-  source_type: "local" | "google_drive";
-  conflict_policy?: "overwrite" | "skip" | "rename";
+  source_type: RestoreSourceType;
+  conflict_policy?: ConflictPolicy;
 }
+
+export type RestoreSourceType = "local" | "google_drive";
+export type ConflictPolicy = "skip" | "rename" | "overwrite";
 
 export interface UploadSummary {
   snapshot_id: string;

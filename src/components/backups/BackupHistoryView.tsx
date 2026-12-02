@@ -49,6 +49,17 @@ export const BackupHistoryView: React.FC<BackupHistoryViewProps> = ({
   const [syncingId, setSyncingId] = useState<string | null>(null);
 
   const handleSyncToCloud = async (snapshot: DatabaseSnapshot) => {
+    if (snapshot.status === "cloud_only") {
+      error("Already in the cloud", "This snapshot only exists in Google Drive; there is nothing local to upload.");
+      return;
+    }
+    if (!snapshot.is_encrypted) {
+      const ok = await tauriApi.confirm(
+        "This snapshot is NOT encrypted. Uploading it puts readable copies of your files (and their names) in Google Drive.\n\nUpload anyway?",
+        "Upload unencrypted backup?"
+      );
+      if (!ok) return;
+    }
     setSyncingId(snapshot.id);
     try {
       const summary = await tauriApi.syncSnapshotToCloud(
