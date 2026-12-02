@@ -337,6 +337,14 @@ fn restore_single_payload(
     };
     let dest_path: &Path = &target;
 
+    // Every manifest written by Secure Backup carries a hash; one without is not trusted.
+    if file_meta.sha256_hash.trim().is_empty() {
+        return Err(format!(
+            "Manifest entry for '{}' has no SHA-256 integrity hash; refusing to restore unverifiable data.",
+            file_meta.relative_path
+        ));
+    }
+
     // 2. Decrypt or use raw bytes
     let mut plaintext = if is_encrypted {
         let pw = passphrase
@@ -412,6 +420,56 @@ fn restore_single_payload(
     })
 }
 
+/// Returns true for snapshot IDs in the format Secure Backup uses for encrypted snapshots
+/// (`YYYYMMDD_HHMMSS_<UUIDv4>`), which never embed the source folder name.
+pub fn looks_like_encrypted_snapshot_id(snapshot_id: &str) -> bool {
+    snapshot_id.len() == 15 + 1 + 36
+        && crate::cloud::gdrive::GoogleDriveProvider::parse_timestamp_from_snapshot_id(snapshot_id)
+            .is_some()
+        && uuid::Uuid::parse_str(&snapshot_id[16..])
+            .map(|u| u.get_version() == Some(uuid::Version::Random))
+            .unwrap_or(false)
+}
+
+/// Rejects manifests that claim "not encrypted" for a snapshot that is known to be
+/// encrypted. Without this, anyone able to write to the vault or the cloud folder could
+/// replace `manifest.json.enc` with a plaintext manifest and have arbitrary content restored.
+pub fn check_manifest_downgrade(
+    snapshot_id: &str,
+    manifest: &BackupManifest,
+    manifest_was_encrypted: bool,
+    catalog_says_encrypted: bool,
+    passphrase_supplied: bool,
+) -> Result<(), String> {
+    if manifest_was_encrypted || manifest.is_encrypted {
+        return Ok(());
+    }
+    if catalog_says_encrypted
+        || passphrase_supplied
+        || looks_like_encrypted_snapshot_id(snapshot_id)
+    {
+        return Err(format!(
+            "Snapshot '{}' is expected to be encrypted, but its manifest is plaintext and marked unencrypted. \
+             The backup may have been tampered with; refusing to restore.",
+            snapshot_id
+        ));
+    }
+    Ok(())
+}
+
+fn catalog_says_encrypted(conn: Option<&Connection>, snapshot_id: &str) -> bool {
+    conn.and_then(|c| {
+        c.query_row(
+            "SELECT is_encrypted FROM snapshots WHERE id = ?1",
+            rusqlite::params![snapshot_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+    })
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
 /// Restores a snapshot from the local backup storage directory.
 pub fn restore_local_snapshot(
     snapshot_id: &str,
@@ -432,6 +490,10 @@ pub fn restore_local_snapshot(
     let enc_manifest_path = snapshot_dir.join("manifest.json.enc");
     let manifest_path = snapshot_dir.join("manifest.json");
 
+    let manifest_was_encrypted = enc_manifest_path.exists()
+        || fs::read(&manifest_path)
+            .map(|b| b.starts_with(crate::encryption::MAGIC_HEADER))
+            .unwrap_or(false);
     let manifest: BackupManifest = if enc_manifest_path.exists() {
         let pw = options
             .passphrase
@@ -479,6 +541,15 @@ pub fn restore_local_snapshot(
             snapshot_id, manifest.id
         ));
     }
+
+    let conn = crate::db::get_connection().ok();
+    check_manifest_downgrade(
+        snapshot_id,
+        &manifest,
+        manifest_was_encrypted,
+        catalog_says_encrypted(conn.as_ref(), snapshot_id),
+        options.passphrase.is_some(),
+    )?;
 
     let mut files_restored = 0;
     let mut files_skipped = 0;
@@ -745,6 +816,8 @@ pub fn restore_cloud_snapshot(
     };
 
     let manifest_bytes = GoogleDriveProvider::download_file_bytes(&access_token, manifest_file_id)?;
+    let manifest_was_encrypted =
+        is_enc_filename || manifest_bytes.starts_with(crate::encryption::MAGIC_HEADER);
 
     let manifest: BackupManifest =
         if is_enc_filename || manifest_bytes.starts_with(crate::encryption::MAGIC_HEADER) {
@@ -769,6 +842,14 @@ pub fn restore_cloud_snapshot(
             snapshot_id, manifest.id
         ));
     }
+
+    check_manifest_downgrade(
+        snapshot_id,
+        &manifest,
+        manifest_was_encrypted,
+        catalog_says_encrypted(Some(conn), snapshot_id),
+        options.passphrase.is_some(),
+    )?;
 
     let mut files_restored = 0;
     let mut files_skipped = 0;
