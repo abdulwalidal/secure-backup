@@ -756,3 +756,67 @@ fn test_scopes_are_non_sensitive_only() {
         ]
     );
 }
+
+// ---- Drive helper regression tests ----
+
+use super::gdrive::{collect_paginated, escape_drive_q, parse_range_end, plaintext_cloud_name};
+
+#[test]
+fn test_drive_listing_follows_every_page() {
+    // Simulates Drive returning 100 results per page across 3 pages (250 files).
+    let mut calls = 0;
+    let all = collect_paginated(|token| {
+        calls += 1;
+        let (start, next) = match token {
+            None => (0, Some("p2".to_string())),
+            Some("p2") => (100, Some("p3".to_string())),
+            Some("p3") => (200, None),
+            Some(other) => panic!("unexpected token {}", other),
+        };
+        let end = if next.is_some() { start + 100 } else { 250 };
+        Ok(((start..end).collect::<Vec<u32>>(), next))
+    })
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(all.len(), 250);
+    assert_eq!(all[249], 249);
+}
+
+#[test]
+fn test_drive_query_escaping() {
+    assert_eq!(escape_drive_q("O'Brien"), "O\\'Brien");
+    assert_eq!(escape_drive_q("back\\slash"), "back\\\\slash");
+    assert_eq!(escape_drive_q("a\\'b"), "a\\\\\\'b");
+}
+
+#[test]
+fn test_plaintext_cloud_names_are_unique_opaque_and_accepted_at_restore() {
+    let a = plaintext_cloud_name("README.md");
+    let b = plaintext_cloud_name("docs/README.md");
+    assert_ne!(a, b);
+    assert_eq!(a, plaintext_cloud_name("README.md"));
+    assert!(!a.contains("README"));
+    assert!(crate::restore::is_valid_opaque_stored_filename(&a));
+    assert!(!crate::restore::is_valid_opaque_stored_filename(
+        "README.md.bin"
+    ));
+}
+
+#[test]
+fn test_resumable_range_header_parsing() {
+    assert_eq!(parse_range_end("bytes=0-8388607"), Some(8388607));
+    assert_eq!(parse_range_end("garbage"), None);
+}
+
+#[test]
+fn test_http_status_errors_are_retryable() {
+    assert!(GoogleDriveProvider::is_retryable_cloud_error(
+        "Failed to list Google Drive files (429): rate limited"
+    ));
+    assert!(GoogleDriveProvider::is_retryable_cloud_error(
+        "Drive file upload failed (403): {\"reason\": \"userRateLimitExceeded\"}"
+    ));
+    assert!(!GoogleDriveProvider::is_retryable_cloud_error(
+        "Drive file upload failed (401): invalid credentials"
+    ));
+}

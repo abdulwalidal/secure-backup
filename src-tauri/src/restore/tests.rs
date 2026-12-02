@@ -1157,3 +1157,176 @@ fn test_cached_key_option_zeroize() {
     opt.zeroize();
     assert!(opt.is_none());
 }
+
+// ---- Regression tests for QA findings ----
+
+fn qa_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_rename_policy_is_accepted_and_keeps_both_files() {
+    use std::str::FromStr;
+    assert_eq!(
+        ConflictPolicy::from_str("rename").unwrap(),
+        ConflictPolicy::Rename
+    );
+
+    let src = qa_dir("sb_qa_rename_src");
+    fs::write(src.join("notes.txt"), b"from backup").unwrap();
+    let backup = crate::backup::create_local_backup(&src, Some("rename-pw")).unwrap();
+
+    let dest = qa_dir("sb_qa_rename_dest");
+    fs::write(dest.join("notes.txt"), b"local edits").unwrap();
+    let opts = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: Some("rename-pw"),
+        conflict_policy: ConflictPolicy::Rename,
+    };
+    let res = restore_local_snapshot(&backup.backup_id, &opts).unwrap();
+    assert_eq!(res.files_restored, 1);
+    assert_eq!(fs::read(dest.join("notes.txt")).unwrap(), b"local edits");
+    assert_eq!(
+        fs::read(dest.join("notes (restored 1).txt")).unwrap(),
+        b"from backup"
+    );
+    assert!(res.items[0].restored_as.is_some());
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&dest);
+    let _ = fs::remove_dir_all(&backup.target_directory);
+}
+
+#[test]
+fn test_plaintext_manifest_downgrade_of_encrypted_snapshot_is_rejected() {
+    let src = qa_dir("sb_qa_downgrade_src");
+    fs::write(src.join("notes.txt"), b"real content").unwrap();
+    let backup = crate::backup::create_local_backup(&src, Some("correct horse")).unwrap();
+    let snap = PathBuf::from(&backup.target_directory);
+
+    // Attacker swaps the encrypted manifest for a plaintext one pointing at planted data.
+    fs::remove_file(snap.join("manifest.json.enc")).unwrap();
+    fs::write(snap.join("data").join("notes.txt"), b"ATTACKER CONTENT").unwrap();
+    let fake = serde_json::json!({
+        "id": backup.backup_id, "source_path": "", "source_name": "x",
+        "created_at": "2026-01-01T00:00:00Z", "total_files": 1, "total_size_bytes": 16,
+        "is_encrypted": false, "encryption_algorithm": null, "salt_hex": null,
+        "files": [{ "relative_path": "notes.txt", "absolute_path": "", "size_bytes": 16,
+                    "sha256_hash": hash_bytes(b"ATTACKER CONTENT"), "modified_timestamp": 0 }]
+    });
+    fs::write(snap.join("manifest.json"), fake.to_string()).unwrap();
+
+    let dest = qa_dir("sb_qa_downgrade_dest");
+    // With the passphrase supplied (what the UI does for encrypted snapshots) ...
+    let with_pw = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: Some("correct horse"),
+        conflict_policy: ConflictPolicy::Overwrite,
+    };
+    let err = restore_local_snapshot(&backup.backup_id, &with_pw).unwrap_err();
+    assert!(err.contains("tampered"), "{}", err);
+    // ... and without it (catalog + ID format still say "encrypted").
+    let without_pw = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: None,
+        conflict_policy: ConflictPolicy::Overwrite,
+    };
+    assert!(restore_local_snapshot(&backup.backup_id, &without_pw).is_err());
+    assert!(!dest.join("notes.txt").exists());
+
+    let _ = crate::backup::delete_local_backup(&backup.backup_id);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&dest);
+}
+
+#[test]
+fn test_restore_rejects_snapshot_id_outside_vault() {
+    let dest = qa_dir("sb_qa_outside_dest");
+    let opts = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: None,
+        conflict_policy: ConflictPolicy::Skip,
+    };
+    for id in ["../outside", "/tmp", "..", "a/../../b"] {
+        assert!(restore_local_snapshot(id, &opts).is_err(), "{}", id);
+    }
+    let _ = fs::remove_dir_all(&dest);
+}
+
+#[test]
+fn test_manifest_entry_without_hash_is_not_restored() {
+    let dest = qa_dir("sb_qa_nohash_dest");
+    let meta = FileMetadata {
+        relative_path: "x.txt".into(),
+        absolute_path: String::new(),
+        size_bytes: 3,
+        sha256_hash: String::new(),
+        modified_timestamp: 0,
+        stored_filename: None,
+    };
+    let target = dest.join("x.txt");
+    let mut key = None;
+    let res = restore_single_payload(
+        b"abc",
+        &meta,
+        false,
+        &target,
+        ConflictPolicy::Skip,
+        &mut key,
+        None,
+    );
+    assert!(res.is_err());
+    assert!(!target.exists());
+    let _ = fs::remove_dir_all(&dest);
+}
+
+#[test]
+fn test_multi_chunk_encrypted_backup_roundtrip_and_passphrase_check() {
+    let src = qa_dir("sb_qa_multichunk_src");
+    let big: Vec<u8> = (0..(3 * 1024 * 1024 + 7))
+        .map(|i| (i * 31 % 256) as u8)
+        .collect();
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("nested").join("big.bin"), &big).unwrap();
+    fs::write(src.join("empty.txt"), b"").unwrap();
+    let backup = crate::backup::create_local_backup(&src, Some("chunky-pw")).unwrap();
+
+    let verify = verify_local_snapshot_passphrase(&backup.backup_id, "chunky-pw").unwrap();
+    assert!(verify.sha256_matched);
+    assert!(verify_local_snapshot_passphrase(&backup.backup_id, "nope").is_err());
+
+    let dest = qa_dir("sb_qa_multichunk_dest");
+    let opts = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: Some("chunky-pw"),
+        conflict_policy: ConflictPolicy::Skip,
+    };
+    let res = restore_local_snapshot(&backup.backup_id, &opts).unwrap();
+    assert_eq!(res.files_restored, 2, "{:?}", res.items);
+    assert_eq!(fs::read(dest.join("nested").join("big.bin")).unwrap(), big);
+    assert_eq!(fs::read(dest.join("empty.txt")).unwrap(), b"");
+    // No temporary files are left behind.
+    let leftovers: Vec<_> = fs::read_dir(dest.join("nested"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("sbtmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    let _ = crate::backup::delete_local_backup(&backup.backup_id);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&dest);
+}
+
+#[test]
+fn test_encrypted_snapshot_id_shape_detection() {
+    assert!(looks_like_encrypted_snapshot_id(
+        "20261203_101500_0b8a9c3e-1d2f-4a5b-9c8d-7e6f5a4b3c2d"
+    ));
+    assert!(!looks_like_encrypted_snapshot_id(
+        "20261203_101500_Docs_1a2b3c4d"
+    ));
+}

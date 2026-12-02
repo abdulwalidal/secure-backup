@@ -1,6 +1,5 @@
 use crate::backup::{
-    create_local_backup_with_options, get_backups_size, list_local_backups, DEFAULT_EXCLUDED_DIRS,
-    DEFAULT_EXCLUDED_FILES,
+    build_exclusion_filter, create_local_backup_with_options, get_backups_size, list_local_backups,
 };
 use crate::models::{
     BackupManifest, BackupResult, CommandResult, FolderInfo, ScanOptions, StorageStats,
@@ -13,6 +12,7 @@ use walkdir::WalkDir;
 pub async fn inspect_folder(
     path: String,
     exclude_common: Option<bool>,
+    custom_exclusions: Option<Vec<String>>,
 ) -> CommandResult<FolderInfo> {
     let join_handle = tauri::async_runtime::spawn_blocking(move || {
         let p = Path::new(&path);
@@ -29,7 +29,12 @@ pub async fn inspect_folder(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
 
-        let exclude = exclude_common.unwrap_or(true);
+        // Same exclusion rules as the real backup, so the preview matches what gets saved.
+        let options = ScanOptions {
+            exclude_common: exclude_common.unwrap_or(true),
+            custom_exclusions: custom_exclusions.unwrap_or_default(),
+        };
+        let filter = build_exclusion_filter(Some(&options))?;
         let mut file_count = 0;
         let mut total_size_bytes = 0;
 
@@ -40,20 +45,9 @@ pub async fn inspect_folder(
                 if entry.path() == p {
                     return true;
                 }
+                let rel = entry.path().strip_prefix(p).unwrap_or(entry.path());
                 let name = entry.file_name().to_string_lossy();
-                if exclude {
-                    if entry.file_type().is_dir()
-                        && DEFAULT_EXCLUDED_DIRS.iter().any(|d| *d == name)
-                    {
-                        return false;
-                    }
-                    if entry.file_type().is_file()
-                        && DEFAULT_EXCLUDED_FILES.iter().any(|f| *f == name)
-                    {
-                        return false;
-                    }
-                }
-                true
+                !filter.is_excluded(rel, &name, entry.file_type().is_dir())
             })
             .filter_map(|e| e.ok())
         {
@@ -130,8 +124,12 @@ pub async fn start_local_backup(
 }
 
 #[tauri::command]
-pub fn get_backup_history() -> CommandResult<Vec<BackupManifest>> {
-    match list_local_backups() {
+pub async fn get_backup_history() -> CommandResult<Vec<BackupManifest>> {
+    let res = tauri::async_runtime::spawn_blocking(list_local_backups)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    match res {
         Ok(manifests) => CommandResult {
             success: true,
             data: Some(manifests),
@@ -146,8 +144,14 @@ pub fn get_backup_history() -> CommandResult<Vec<BackupManifest>> {
 }
 
 #[tauri::command]
-pub fn delete_backup_snapshot(snapshot_id: String) -> CommandResult<bool> {
-    match crate::backup::delete_local_backup(&snapshot_id) {
+pub async fn delete_backup_snapshot(snapshot_id: String) -> CommandResult<bool> {
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        crate::backup::delete_local_backup(&snapshot_id)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
+    .and_then(|r| r);
+    match res {
         Ok(_) => CommandResult {
             success: true,
             data: Some(true),
@@ -516,6 +520,14 @@ pub async fn restore_snapshot(
     };
     use std::path::PathBuf;
     use std::str::FromStr;
+
+    if let Err(e) = crate::security::validate_snapshot_id(&snapshot_id) {
+        return CommandResult {
+            success: false,
+            data: None,
+            error: Some(e),
+        };
+    }
 
     // 1. Validate destination path
     let dest_path = PathBuf::from(&destination_dir);
