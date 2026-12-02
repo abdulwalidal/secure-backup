@@ -1157,3 +1157,26 @@ fn test_cached_key_option_zeroize() {
     opt.zeroize();
     assert!(opt.is_none());
 }
+
+// ---- Regression tests for QA findings ----
+
+fn qa_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_restore_rejects_snapshot_id_outside_vault() {
+    let dest = qa_dir("sb_qa_outside_dest");
+    let opts = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: None,
+        conflict_policy: ConflictPolicy::Skip,
+    };
+    for id in ["../outside", "/tmp", "..", "a/../../b"] {
+        assert!(restore_local_snapshot(id, &opts).is_err(), "{}", id);
+    }
+    let _ = fs::remove_dir_all(&dest);
+}

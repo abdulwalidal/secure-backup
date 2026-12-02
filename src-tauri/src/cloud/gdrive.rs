@@ -1113,6 +1113,7 @@ impl CloudProvider for GoogleDriveProvider {
         conn: &Connection,
         snapshot_id: &str,
     ) -> Result<super::UploadSummary, String> {
+        crate::security::validate_snapshot_id(snapshot_id)?;
         let access_token = Self::get_valid_access_token(conn)?;
 
         // 1. Locate local snapshot folder

@@ -363,6 +363,7 @@ pub fn restore_local_snapshot(
     options: &RestoreOptions,
 ) -> Result<RestoreResult, String> {
     let start_time = Instant::now();
+    crate::security::validate_snapshot_id(snapshot_id)?;
     let backups_base = crate::backup::get_backups_dir();
     let snapshot_dir = backups_base.join(snapshot_id);
 

@@ -60,3 +60,29 @@ fn protect_functions_succeed_on_windows() {
 
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+#[test]
+fn validate_snapshot_id_allows_names_but_blocks_traversal() {
+    use super::validate_snapshot_id;
+    for ok in [
+        "20250101_120000_my..notes",
+        "20250101_120000_My Folder",
+        "20261203_101500_0b8a9c3e-1d2f-4a5b-9c8d-7e6f5a4b3c2d",
+    ] {
+        assert!(validate_snapshot_id(ok).is_ok(), "{}", ok);
+    }
+    for bad in [
+        "",
+        "  ",
+        ".",
+        "..",
+        "../outside",
+        "a/b",
+        "a\\b",
+        "C:evil",
+        "x\0y",
+        "/abs",
+    ] {
+        assert!(validate_snapshot_id(bad).is_err(), "{:?}", bad);
+    }
+}

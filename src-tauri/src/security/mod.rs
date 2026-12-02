@@ -47,5 +47,33 @@ pub fn protect_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 
     Ok(())
 }
+/// Validates a snapshot ID before it is joined onto the backups directory.
+///
+/// A snapshot ID is a single path component: it may contain letters, digits, spaces and
+/// punctuation such as `-`, `_` and `.` (legacy IDs embed the source folder name, e.g.
+/// `20250101_120000_my..notes`), but never a path separator, a drive/stream colon, a NUL or
+/// control character, or be exactly `.` / `..`.
+pub fn validate_snapshot_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("Snapshot ID is required.".to_string());
+    }
+    if id.len() > 255 {
+        return Err("Snapshot ID is too long.".to_string());
+    }
+    if id == "." || id == ".." {
+        return Err("Invalid snapshot ID.".to_string());
+    }
+    if id
+        .chars()
+        .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+    {
+        return Err(
+            "Invalid snapshot ID format: path separators and special characters are not permitted."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
