@@ -161,11 +161,15 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   };
 
   const handleGeneratePassphrase = () => {
+    // Cryptographically secure generator (Math.random is predictable).
+    // 32 characters from a 64-symbol alphabet = 192 bits of entropy; 256 % 64 == 0, so no bias.
     const chars =
-      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()_+~=";
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
     let generated = "";
-    for (let i = 0; i < 20; i++) {
-      generated += chars.charAt(Math.floor(Math.random() * chars.length));
+    for (const b of bytes) {
+      generated += chars[b % chars.length];
     }
     setPassphrase(generated);
     setConfirmPassphrase(generated);

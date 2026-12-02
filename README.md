@@ -44,7 +44,7 @@ A lightweight desktop backup application built with Rust and Tauri 2. Secure Bac
 - **Cryptographic Tamper Detection**: Every file is fingerprinted with streaming SHA-256 digests prior to encryption. During restoration, integrity digests are checked against the decrypted contents, and AES-256-GCM GHASH tags ensure any corrupted or altered ciphertext is rejected.
 - **Google Drive Integration**: Connects via OAuth 2.0 PKCE using a local loopback listener. Files are uploaded directly to a dedicated `"Secure Backup Vault"` folder via Google Drive REST API v3 multipart uploads.
 - **Full Restoration & Catalog Reconstruction**: Restore entire snapshots or recover catalogs from cloud manifests onto fresh installs, complete with strict path-traversal prevention.
-- **High-Entropy Key Generator**: Includes a client-side CSPRNG-powered passphrase generator to create 256-bit entropy keys.
+- **High-Entropy Key Generator**: Includes a client-side CSPRNG-powered (`crypto.getRandomValues`) passphrase generator producing 32-character, 192-bit-entropy passphrases.
 - **Embedded Local Ledger**: Powered by an embedded SQLite database (`rusqlite`) for fast, zero-configuration local indexing of snapshots, file hashes, and synchronization states.
 - **Resource Efficient**: Native Rust core with minimal memory footprint, avoiding resource-heavy browser runtimes.
 
@@ -344,7 +344,7 @@ Google Drive sign-in needs a Google OAuth client (type **Desktop app**) whose co
 ## Basic Workflow
 
 1. **Select Source Directory**: Click **Select Folder** on the Dashboard and choose the folder you wish to back up.
-2. **Enter or Generate Passphrase**: Provide a strong master passphrase, or click **Generate Secure Key** to generate a 256-bit passphrase.
+2. **Enter or Generate Passphrase**: Provide a strong master passphrase, or click **Generate Secure Key** to generate a random 192-bit passphrase.
 3. **Run Backup**: Click **Start Encrypted Backup**. The files are scanned, fingerprinted with SHA-256, encrypted with AES-256-GCM, and recorded in your local SQLite ledger.
 4. **Cloud Synchronization (Optional)**:
    - Navigate to **Settings** and connect your Google Drive account via OAuth 2.0 PKCE.
