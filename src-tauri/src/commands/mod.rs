@@ -707,3 +707,80 @@ pub async fn verify_snapshot_passphrase(
         },
     }
 }
+
+#[derive(serde::Serialize)]
+pub struct GoogleDriveConfig {
+    /// "custom" (entered in Settings), "builtin" (compiled into this build) or "missing".
+    pub source: crate::cloud::gdrive::CredentialSource,
+    /// The custom client ID, if any. Built-in credentials are never sent to the UI.
+    pub custom_client_id: Option<String>,
+    pub has_custom_secret: bool,
+}
+
+fn read_gdrive_config(conn: &rusqlite::Connection) -> GoogleDriveConfig {
+    use crate::cloud::gdrive::{
+        GoogleDriveProvider, GDRIVE_SETTING_CLIENT_ID, GDRIVE_SETTING_CLIENT_SECRET,
+    };
+    let custom_client_id = crate::db::get_setting(conn, GDRIVE_SETTING_CLIENT_ID)
+        .ok()
+        .flatten();
+    let has_custom_secret = crate::db::get_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)
+        .ok()
+        .flatten()
+        .is_some();
+    GoogleDriveConfig {
+        source: GoogleDriveProvider::credential_source(conn),
+        custom_client_id,
+        has_custom_secret,
+    }
+}
+
+#[tauri::command]
+pub fn get_gdrive_config() -> CommandResult<GoogleDriveConfig> {
+    match crate::db::get_connection() {
+        Ok(conn) => CommandResult {
+            success: true,
+            data: Some(read_gdrive_config(&conn)),
+            error: None,
+        },
+        Err(e) => CommandResult {
+            success: false,
+            data: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// Saves a user-supplied Google OAuth client. A blank `client_id` reverts to the built-in client.
+#[tauri::command]
+pub fn set_gdrive_credentials(
+    client_id: String,
+    client_secret: Option<String>,
+) -> CommandResult<GoogleDriveConfig> {
+    let conn = match crate::db::get_connection() {
+        Ok(c) => c,
+        Err(e) => {
+            return CommandResult {
+                success: false,
+                data: None,
+                error: Some(e),
+            }
+        }
+    };
+    match crate::cloud::gdrive::GoogleDriveProvider::set_custom_credentials(
+        &conn,
+        &client_id,
+        client_secret.as_deref(),
+    ) {
+        Ok(_) => CommandResult {
+            success: true,
+            data: Some(read_gdrive_config(&conn)),
+            error: None,
+        },
+        Err(e) => CommandResult {
+            success: false,
+            data: None,
+            error: Some(e),
+        },
+    }
+}

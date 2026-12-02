@@ -11,9 +11,10 @@ pub mod security;
 use commands::{
     connect_google_drive, delete_backup_snapshot, disconnect_cloud_provider,
     discover_cloud_snapshots, get_backup_history, get_cloud_providers, get_database_snapshot_files,
-    get_database_snapshots, get_database_stats, get_storage_stats, inspect_folder,
-    rebuild_database_from_cloud, restore_snapshot, start_local_backup, sync_snapshot_to_cloud,
-    test_encryption_roundtrip, verify_snapshot_passphrase,
+    get_database_snapshots, get_database_stats, get_gdrive_config, get_storage_stats,
+    inspect_folder, rebuild_database_from_cloud, restore_snapshot, set_gdrive_credentials,
+    start_local_backup, sync_snapshot_to_cloud, test_encryption_roundtrip,
+    verify_snapshot_passphrase,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -51,7 +52,9 @@ pub fn run() {
             discover_cloud_snapshots,
             rebuild_database_from_cloud,
             restore_snapshot,
-            verify_snapshot_passphrase
+            verify_snapshot_passphrase,
+            get_gdrive_config,
+            set_gdrive_credentials
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

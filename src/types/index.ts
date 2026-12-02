@@ -157,3 +157,9 @@ export interface UploadSummary {
   vault_folder_id: string;
   snapshot_folder_id: string;
 }
+
+export interface GoogleDriveConfig {
+  source: "custom" | "builtin" | "missing";
+  custom_client_id?: string | null;
+  has_custom_secret: boolean;
+}

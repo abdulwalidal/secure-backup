@@ -23,3 +23,6 @@ dist-ssr
 *.sln
 *.sw?
 my-backups
+
+# Local env files
+.env

@@ -17,16 +17,110 @@ pub const GDRIVE_SETTING_USER_EMAIL: &str = "gdrive_user_email";
 pub const GDRIVE_SETTING_CLIENT_ID: &str = "gdrive_client_id";
 pub const GDRIVE_SETTING_CLIENT_SECRET: &str = "gdrive_client_secret";
 
-// Public OAuth client identifier for Secure Backup desktop app.
-// Users can optionally override this in SQLite app_settings for custom GCP quotas.
-pub const DEFAULT_GDRIVE_CLIENT_ID: &str =
-    "852174391280-9t7n43f8u8g7q1p9r0m8k3a1v9c4b7x.apps.googleusercontent.com";
+/// OAuth client credentials baked into this build at compile time.
+///
+/// Populated from `SB_GDRIVE_CLIENT_ID` / `SB_GDRIVE_CLIENT_SECRET`, either exported in the
+/// build environment (e.g. GitHub Actions secrets for release builds) or read by `build.rs`
+/// from a git-ignored `src-tauri/.env` file. Google "Desktop app" OAuth clients require the
+/// client secret at the token endpoint even with PKCE; Google documents that this secret is
+/// not treated as confidential for installed applications.
+const BUILTIN_CLIENT_ID: Option<&str> = option_env!("SB_GDRIVE_CLIENT_ID");
+const BUILTIN_CLIENT_SECRET: Option<&str> = option_env!("SB_GDRIVE_CLIENT_SECRET");
+
+/// How long the loopback listener waits for the user to finish Google sign-in (2FA included).
+const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_USERINFO_ENDPOINT: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
-const GOOGLE_DRIVE_SCOPE: &str =
-    "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
+const GOOGLE_USERINFO_ENDPOINT: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+/// Only non-sensitive scopes, so the consent screen can be published to Production
+/// without Google's app verification process.
+pub const GOOGLE_DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file openid email";
+
+/// Where the OAuth client credentials in use came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSource {
+    /// Entered by the user in Settings (stored in `app_settings`).
+    Custom,
+    /// Compiled into this build.
+    Builtin,
+    /// Neither is available: Google Drive cannot be used until the user adds credentials.
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthClientCredentials {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub source: CredentialSource,
+}
+
+pub const MISSING_CREDENTIALS_ERROR: &str = "Google Drive isn't configured in this build. \
+Add your own Google OAuth client (Desktop app type) in Settings → Advanced, \
+or build the app with SB_GDRIVE_CLIENT_ID and SB_GDRIVE_CLIENT_SECRET set (see docs/GOOGLE_OAUTH_SETUP.md).";
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Pure credential resolution: a user-supplied client wins over the compiled-in one.
+pub fn resolve_credentials_from(
+    custom_id: Option<&str>,
+    custom_secret: Option<&str>,
+    builtin_id: Option<&str>,
+    builtin_secret: Option<&str>,
+) -> Result<OAuthClientCredentials, String> {
+    if let Some(client_id) = non_empty(custom_id) {
+        return Ok(OAuthClientCredentials {
+            client_id,
+            client_secret: non_empty(custom_secret),
+            source: CredentialSource::Custom,
+        });
+    }
+    if let Some(client_id) = non_empty(builtin_id) {
+        return Ok(OAuthClientCredentials {
+            client_id,
+            client_secret: non_empty(builtin_secret),
+            source: CredentialSource::Builtin,
+        });
+    }
+    Err(MISSING_CREDENTIALS_ERROR.to_string())
+}
+
+/// Escapes text for safe interpolation into the loopback callback HTML page.
+pub fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Turns Google's OAuth `error` callback codes into guidance a user can act on.
+pub fn describe_oauth_error(code: &str) -> String {
+    match code {
+        "access_denied" => "Google denied access. Either you declined the consent screen, or this \
+app's Google Cloud OAuth consent screen is still in Testing mode and your account is not on its \
+Test users list. The app owner must publish the consent screen to Production \
+(see docs/GOOGLE_OAUTH_SETUP.md), or you can use your own OAuth client in Settings → Advanced."
+            .to_string(),
+        "invalid_client" | "unauthorized_client" => "Google rejected this app's OAuth client ID. \
+Check that the client exists, is of type \"Desktop app\", and that the ID/secret are correct."
+            .to_string(),
+        other => format!("Google authorization failed: {}", other),
+    }
+}
 
 #[derive(Default)]
 pub struct GoogleDriveProvider;
@@ -89,18 +183,81 @@ pub fn validate_oauth_state(
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OAuthCallbackParams {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Parses the loopback request path. Returns `None` when the request carries none of the
+/// OAuth callback parameters (so it is not the redirect we are waiting for).
+pub fn parse_oauth_callback(request_path: &str) -> Option<OAuthCallbackParams> {
+    let parsed = Url::parse(&format!("http://localhost{}", request_path)).ok()?;
+    let mut params = OAuthCallbackParams::default();
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => params.code = Some(v.to_string()),
+            "state" => params.state = Some(v.to_string()),
+            "error" => params.error = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    if params.code.is_none() && params.state.is_none() && params.error.is_none() {
+        None
+    } else {
+        Some(params)
+    }
+}
+
 impl GoogleDriveProvider {
-    pub fn get_client_id(conn: &Connection) -> String {
-        get_setting(conn, GDRIVE_SETTING_CLIENT_ID)
+    /// Resolves the OAuth client to use: user override in Settings, else the compiled-in client.
+    pub fn resolve_credentials(conn: &Connection) -> Result<OAuthClientCredentials, String> {
+        let custom_id = get_setting(conn, GDRIVE_SETTING_CLIENT_ID).ok().flatten();
+        let custom_secret = get_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)
             .ok()
-            .flatten()
-            .unwrap_or_else(|| DEFAULT_GDRIVE_CLIENT_ID.to_string())
+            .flatten();
+        resolve_credentials_from(
+            custom_id.as_deref(),
+            custom_secret.as_deref(),
+            BUILTIN_CLIENT_ID,
+            BUILTIN_CLIENT_SECRET,
+        )
     }
 
-    pub fn get_client_secret(conn: &Connection) -> Option<String> {
-        get_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)
-            .ok()
-            .flatten()
+    /// Reports where credentials come from without exposing them.
+    pub fn credential_source(conn: &Connection) -> CredentialSource {
+        Self::resolve_credentials(conn)
+            .map(|c| c.source)
+            .unwrap_or(CredentialSource::Missing)
+    }
+
+    /// Stores (or, when `client_id` is blank, clears) a user-supplied OAuth client.
+    /// Changing the client invalidates existing tokens, so the session is disconnected.
+    pub fn set_custom_credentials(
+        conn: &Connection,
+        client_id: &str,
+        client_secret: Option<&str>,
+    ) -> Result<CredentialSource, String> {
+        let id = client_id.trim();
+        if id.is_empty() {
+            delete_setting(conn, GDRIVE_SETTING_CLIENT_ID)?;
+            delete_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)?;
+        } else {
+            if !id.ends_with(".apps.googleusercontent.com") {
+                return Err(
+                    "That doesn't look like a Google OAuth client ID (it should end with .apps.googleusercontent.com)."
+                        .to_string(),
+                );
+            }
+            set_setting(conn, GDRIVE_SETTING_CLIENT_ID, id)?;
+            match non_empty(client_secret) {
+                Some(secret) => set_setting(conn, GDRIVE_SETTING_CLIENT_SECRET, &secret)?,
+                None => delete_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)?,
+            }
+        }
+        GoogleDriveProvider.disconnect(conn)?;
+        Ok(Self::credential_source(conn))
     }
 
     /// Starts an OAuth 2.0 PKCE flow by creating a local loopback server,
@@ -144,92 +301,54 @@ impl GoogleDriveProvider {
         let redirect_uri = format!("http://127.0.0.1:{}", port);
         let pkce = generate_pkce();
         let state = generate_oauth_state();
-        let client_id = Self::get_client_id(conn);
+        let creds = Self::resolve_credentials(conn)?;
 
-        let auth_url = Self::build_auth_url(&client_id, &redirect_uri, &pkce, &state)?;
+        let auth_url = Self::build_auth_url(&creds.client_id, &redirect_uri, &pkce, &state)?;
+
+        let server = tiny_http::Server::from_listener(listener, None)
+            .map_err(|e| format!("Failed to initialize HTTP loopback server: {}", e))?;
 
         // Open the browser to Google Login
         if let Err(e) = open::that(&auth_url) {
             eprintln!("Could not automatically open browser: {}", e);
         }
 
-        // Wait for incoming HTTP request (with a 90 second timeout)
-        let server = tiny_http::Server::from_listener(listener, None)
-            .map_err(|e| format!("Failed to initialize HTTP loopback server: {}", e))?;
+        let callback = Self::await_oauth_callback(&server, OAUTH_CALLBACK_TIMEOUT)?;
+        let (request, params) = callback;
 
-        let request = server
-            .recv_timeout(Duration::from_secs(90))
-            .map_err(|e| format!("HTTP receive error: {}", e))?
-            .ok_or_else(|| "OAuth authorization timed out. Please try again.".to_string())?;
-
-        let req_url = format!("http://localhost{}", request.url());
-        let parsed_url =
-            Url::parse(&req_url).map_err(|e| format!("Failed to parse callback request: {}", e))?;
-
-        let mut auth_code = None;
-        let mut error_msg = None;
-        let mut callback_state = None;
-
-        for (k, v) in parsed_url.query_pairs() {
-            if k == "code" {
-                auth_code = Some(v.to_string());
-            } else if k == "error" {
-                error_msg = Some(v.to_string());
-            } else if k == "state" {
-                callback_state = Some(v.to_string());
-            }
+        if let Some(err) = params.error {
+            let message = describe_oauth_error(&err);
+            Self::respond_html(request, "Google Authorization Failed", &message, false);
+            return Err(message);
         }
 
-        if let Some(err) = error_msg {
-            let response = tiny_http::Response::from_string(format!(
-                "<html><body style='font-family: sans-serif; text-align: center; padding: 40px;'>\
-                <h2>Google Authorization Failed</h2><p>Error: {}</p>\
-                <p>You can close this tab and return to Secure Backup.</p></body></html>",
-                err
-            ))
-            .with_header(
-                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html"[..]).unwrap(),
-            );
-            let _ = request.respond(response);
-            return Err(format!("Google authorization denied: {}", err));
-        }
-
-        if let Err(err_msg) = validate_oauth_state(callback_state.as_deref(), &state) {
-            let response = tiny_http::Response::from_string(format!(
-                "<html><body style='font-family: sans-serif; text-align: center; padding: 40px;'>\
-                <h2>Security Verification Failed</h2><p>{}</p>\
-                <p>You can close this tab and return to Secure Backup.</p></body></html>",
-                err_msg
-            ))
-            .with_header(
-                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html"[..]).unwrap(),
-            );
-            let _ = request.respond(response);
+        if let Err(err_msg) = validate_oauth_state(params.state.as_deref(), &state) {
+            Self::respond_html(request, "Security Verification Failed", &err_msg, false);
             return Err(err_msg);
         }
 
-        let code = auth_code
-            .ok_or_else(|| "No authorization code found in callback query.".to_string())?;
+        let code = match params.code {
+            Some(code) => code,
+            None => {
+                let msg = "No authorization code found in callback query.".to_string();
+                Self::respond_html(request, "Google Authorization Failed", &msg, false);
+                return Err(msg);
+            }
+        };
 
-        // Respond with a clean success page to the user's browser
-        let success_html = "<html><body style='font-family: sans-serif; text-align: center; padding: 50px; background: #0f172a; color: #f8fafc;'>\
-            <h2 style='color: #10b981;'>✓ Secure Backup Connected!</h2>\
-            <p>Google Drive authorization was successful.</p>\
-            <p style='color: #94a3b8;'>You can safely close this browser window and return to the application.</p>\
-            </body></html>";
-
-        let response = tiny_http::Response::from_string(success_html).with_header(
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html"[..]).unwrap(),
+        Self::respond_html(
+            request,
+            "✓ Secure Backup Connected!",
+            "Google Drive authorization was successful.",
+            true,
         );
-        let _ = request.respond(response);
 
         // Exchange the code for tokens
-        let client_secret = Self::get_client_secret(conn);
         let tokens = Self::exchange_code_for_tokens(
             &code,
             &redirect_uri,
-            &client_id,
-            client_secret.as_deref(),
+            &creds.client_id,
+            creds.client_secret.as_deref(),
             &pkce.verifier,
         )?;
 
@@ -267,6 +386,55 @@ impl GoogleDriveProvider {
         })
     }
 
+    /// Waits for the browser to hit the loopback redirect. Requests that are not an OAuth
+    /// callback (e.g. `/favicon.ico`, port probes) get a 404 and are ignored.
+    fn await_oauth_callback(
+        server: &tiny_http::Server,
+        timeout: Duration,
+    ) -> Result<(tiny_http::Request, OAuthCallbackParams), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(
+                    "Google sign-in timed out after 5 minutes. Please try again.".to_string(),
+                );
+            }
+            let request = server
+                .recv_timeout(remaining)
+                .map_err(|e| format!("HTTP receive error: {}", e))?
+                .ok_or_else(|| {
+                    "Google sign-in timed out after 5 minutes. Please try again.".to_string()
+                })?;
+
+            match parse_oauth_callback(request.url()) {
+                Some(params) => return Ok((request, params)),
+                None => {
+                    let _ = request.respond(tiny_http::Response::empty(404));
+                }
+            }
+        }
+    }
+
+    fn respond_html(request: tiny_http::Request, title: &str, message: &str, ok: bool) {
+        let color = if ok { "#10b981" } else { "#f43f5e" };
+        let html = format!(
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Secure Backup</title></head>\
+             <body style='font-family: sans-serif; text-align: center; padding: 50px; background: #0f172a; color: #f8fafc;'>\
+             <h2 style='color: {color};'>{title}</h2><p>{message}</p>\
+             <p style='color: #94a3b8;'>You can close this tab and return to Secure Backup.</p>\
+             </body></html>",
+            color = color,
+            title = html_escape(title),
+            message = html_escape(message),
+        );
+        let response = tiny_http::Response::from_string(html).with_header(
+            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+                .expect("static header is valid"),
+        );
+        let _ = request.respond(response);
+    }
+
     fn exchange_code_for_tokens(
         code: &str,
         redirect_uri: &str,
@@ -300,6 +468,16 @@ impl GoogleDriveProvider {
         if !res.status().is_success() {
             let status = res.status();
             let body = res.text().unwrap_or_default();
+            if body.contains("invalid_client") || body.contains("unauthorized_client") {
+                return Err(describe_oauth_error("invalid_client"));
+            }
+            if body.contains("client_secret is missing") {
+                return Err(
+                    "Google requires the OAuth client secret for Desktop app clients. Add it in Settings → Advanced \
+                     (or set SB_GDRIVE_CLIENT_SECRET when building)."
+                        .to_string(),
+                );
+            }
             return Err(format!("Token exchange failed ({}): {}", status, body));
         }
 
@@ -343,8 +521,7 @@ impl GoogleDriveProvider {
         let refresh_token = get_setting(conn, GDRIVE_SETTING_REFRESH_TOKEN)?
             .ok_or_else(|| "No refresh token available to renew session.".to_string())?;
 
-        let client_id = Self::get_client_id(conn);
-        let client_secret = Self::get_client_secret(conn);
+        let creds = Self::resolve_credentials(conn)?;
 
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -352,12 +529,12 @@ impl GoogleDriveProvider {
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
         let mut form_params = vec![
-            ("client_id", client_id.as_str()),
+            ("client_id", creds.client_id.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
         ];
 
-        if let Some(ref sec) = client_secret {
+        if let Some(ref sec) = creds.client_secret {
             form_params.push(("client_secret", sec.as_str()));
         }
 
@@ -380,6 +557,9 @@ impl GoogleDriveProvider {
             let body = res.text().unwrap_or_default();
 
             // If refresh token was revoked, expired, or invalid, clear stale credentials
+            if body.contains("invalid_client") || body.contains("unauthorized_client") {
+                return Err(describe_oauth_error("invalid_client"));
+            }
             if status.as_u16() == 400 || status.as_u16() == 401 || body.contains("invalid_grant") {
                 let _ = delete_setting(conn, GDRIVE_SETTING_ACCESS_TOKEN);
                 let _ = delete_setting(conn, GDRIVE_SETTING_REFRESH_TOKEN);

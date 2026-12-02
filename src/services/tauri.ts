@@ -16,6 +16,7 @@ import type {
   RestoreOptions,
   CommandResult,
   UploadSummary,
+  GoogleDriveConfig,
 } from "../types";
 
 /**
@@ -193,6 +194,21 @@ export const tauriApi = {
       { providerType: provider }
     );
     return Array.isArray(snapshots) ? snapshots : [];
+  },
+
+  async getGoogleDriveConfig(): Promise<GoogleDriveConfig> {
+    return invokeCommand<GoogleDriveConfig>("get_gdrive_config");
+  },
+
+  /** Saves a custom Google OAuth client. Pass an empty clientId to revert to the built-in one. */
+  async setGoogleDriveCredentials(
+    clientId: string,
+    clientSecret?: string
+  ): Promise<GoogleDriveConfig> {
+    return invokeCommand<GoogleDriveConfig>("set_gdrive_credentials", {
+      clientId,
+      clientSecret: clientSecret?.trim() ? clientSecret.trim() : null,
+    });
   },
 
   async rebuildDatabaseFromCloud(provider: string): Promise<number> {

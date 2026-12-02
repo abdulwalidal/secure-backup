@@ -335,6 +335,10 @@ Secure Backup is engineered for desktop operating systems using Tauri 2:
    ```
    Installers (`.deb`, `.AppImage` on Linux) will be generated in `src-tauri/target/release/bundle/`.
 
+### Google Drive credentials
+
+Google Drive sign-in needs a Google OAuth client (type **Desktop app**) whose consent screen is **published to Production**. Copy `src-tauri/.env.example` to `src-tauri/.env` and fill it in before building, or paste your own client under **Settings → Advanced** at runtime. If you see *"Access denied – contact the developer"*, the consent screen is still in Testing mode. See [docs/GOOGLE_OAUTH_SETUP.md](docs/GOOGLE_OAUTH_SETUP.md).
+
 ---
 
 ## Basic Workflow
