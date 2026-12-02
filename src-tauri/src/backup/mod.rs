@@ -150,6 +150,16 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         ));
     }
 
+    // A passphrase that is present but blank is a mistake, never a request for plaintext.
+    if let Some(pw) = passphrase {
+        if pw.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Passphrase cannot be blank. Enter a passphrase or turn encryption off.",
+            ));
+        }
+    }
+
     let source_name = source_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -160,7 +170,7 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
     let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
     let total_files = files.len();
 
-    let is_encrypted = passphrase.is_some() && !passphrase.unwrap().trim().is_empty();
+    let is_encrypted = passphrase.is_some();
 
     // 2. Prepare backup snapshot folder
     let backup_id = if is_encrypted {
