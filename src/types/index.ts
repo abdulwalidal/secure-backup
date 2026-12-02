@@ -88,6 +88,8 @@ export interface RestoreFileItem {
   status: "restored" | "skipped" | "failed";
   size_bytes: number;
   error?: string;
+  /** Set when the "rename" policy restored the file under a new name. */
+  restored_as?: string;
 }
 
 export interface RestoreResult {
@@ -146,8 +148,10 @@ export interface RestoreOptions {
   destination_path: string;
   passphrase?: string;
   source_type: "local" | "google_drive";
-  conflict_policy?: "overwrite" | "skip" | "rename";
+  conflict_policy?: ConflictPolicy;
 }
+
+export type ConflictPolicy = "skip" | "rename" | "overwrite";
 
 export interface UploadSummary {
   snapshot_id: string;
