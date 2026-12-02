@@ -42,10 +42,15 @@ async function invokeCommand<T>(
 
 export const tauriApi = {
   // Folder inspection
-  async inspectFolder(path: string, excludeCommon = true): Promise<FolderInfo> {
+  async inspectFolder(
+    path: string,
+    excludeCommon = true,
+    customExclusions: string[] = []
+  ): Promise<FolderInfo> {
     return invokeCommand<FolderInfo>("inspect_folder", {
       path,
       excludeCommon,
+      customExclusions,
     });
   },
 

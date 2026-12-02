@@ -127,16 +127,36 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
       const path = await tauriApi.selectDirectory("Select Folder to Backup");
       if (!path) return;
       setSelectedPath(path);
-      setIsInspecting(true);
-
-      const infoResult = await tauriApi.inspectFolder(path);
-      setFolderInfo(infoResult);
-      setIsInspecting(false);
     } catch (e: unknown) {
-      setIsInspecting(false);
-      error("Failed to inspect folder", String(e));
+      error("Folder picker failed", String(e));
     }
   };
+
+  // Re-inspect whenever the folder or the exclusion rules change, so the preview
+  // (file count and size) always matches what the backup will actually contain.
+  useEffect(() => {
+    if (!selectedPath) return;
+    let cancelled = false;
+    setIsInspecting(true);
+    tauriApi
+      .inspectFolder(selectedPath, enableDefaultExclusions, [
+        ...selectedPresets,
+        ...customPatterns,
+      ])
+      .then((infoResult) => {
+        if (!cancelled) setFolderInfo(infoResult);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) error("Failed to inspect folder", String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setIsInspecting(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPath, enableDefaultExclusions, selectedPresets, customPatterns]);
 
   // Toggle exclusion presets
   const togglePreset = (pattern: string) => {
