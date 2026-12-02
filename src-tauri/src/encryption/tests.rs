@@ -168,3 +168,108 @@ fn test_archive_payload_tampering_detection() {
     let truncated = &encrypted[..20];
     assert!(decrypt_archive_payload(truncated, password).is_err());
 }
+
+// ---- SECBKP02 streaming format ----
+
+type DecryptOutcome = Result<(Vec<u8>, StreamDigest), String>;
+
+fn v2_roundtrip(data: &[u8], chunk: u32) -> (Vec<u8>, DecryptOutcome) {
+    let salt = generate_salt();
+    let key = derive_key("stream-pass", &salt).unwrap();
+    let mut ct = Vec::new();
+    let enc = encrypt_stream_v2(&mut &data[..], &mut ct, &key, &salt, chunk).unwrap();
+    assert_eq!(enc.plaintext_len, data.len() as u64);
+    assert_eq!(enc.sha256_hex, crate::hashing::hash_bytes(data));
+    let dec = decrypt_v2_bytes(&ct, &key);
+    (ct, dec)
+}
+
+fn decrypt_v2_bytes(ct: &[u8], key: &[u8; 32]) -> DecryptOutcome {
+    let mut reader = ct;
+    let header = read_v2_header(&mut reader)?;
+    let mut out = Vec::new();
+    let digest = decrypt_stream_v2(&mut reader, &mut out, &header, key)?;
+    Ok((out, digest))
+}
+
+#[test]
+fn test_v2_roundtrip_sizes() {
+    // Empty, smaller than a chunk, exactly one chunk, exact multiple, and a partial tail.
+    for len in [0usize, 1, 31, 32, 64, 65, 1000] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let (_, dec) = v2_roundtrip(&data, 32);
+        let (pt, digest) = dec.unwrap();
+        assert_eq!(pt, data, "len {}", len);
+        assert_eq!(digest.sha256_hex, crate::hashing::hash_bytes(&data));
+    }
+}
+
+#[test]
+fn test_v2_detects_format() {
+    let (ct, _) = v2_roundtrip(b"hello", 32);
+    assert_eq!(detect_format(&ct), PayloadFormat::V2);
+    assert_eq!(detect_format(b"SECBKP01xxxx"), PayloadFormat::V1);
+    assert_eq!(detect_format(b"plain"), PayloadFormat::Unknown);
+}
+
+#[test]
+fn test_v2_rejects_wrong_key() {
+    let salt = generate_salt();
+    let key = derive_key("right", &salt).unwrap();
+    let mut ct = Vec::new();
+    encrypt_stream_v2(&mut &b"secret data"[..], &mut ct, &key, &salt, 32).unwrap();
+    let wrong = derive_key("wrong", &salt).unwrap();
+    assert!(decrypt_v2_bytes(&ct, &wrong).is_err());
+}
+
+#[test]
+fn test_v2_rejects_tampering_truncation_and_reordering() {
+    let data: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
+    let salt = generate_salt();
+    let key = derive_key("pw", &salt).unwrap();
+    let mut ct = Vec::new();
+    encrypt_stream_v2(&mut &data[..], &mut ct, &key, &salt, 32).unwrap();
+    let chunk = 32 + 16;
+
+    // Bit flip in a body chunk.
+    let mut flipped = ct.clone();
+    flipped[V2_HEADER_LEN + 5] ^= 1;
+    assert!(decrypt_v2_bytes(&flipped, &key).is_err());
+
+    // Header tamper (header is AAD).
+    let mut hdr = ct.clone();
+    hdr[45] ^= 1;
+    assert!(decrypt_v2_bytes(&hdr, &key).is_err());
+
+    // Truncation at a chunk boundary: drop the final chunk.
+    let body_len = ct.len() - V2_HEADER_LEN;
+    let full_chunks = body_len / chunk;
+    let truncated = &ct[..V2_HEADER_LEN + (full_chunks - 1) * chunk];
+    assert!(decrypt_v2_bytes(truncated, &key).is_err());
+
+    // Swap the first two chunks.
+    let mut swapped = ct.clone();
+    let a = V2_HEADER_LEN;
+    let b = a + chunk;
+    let first = ct[a..b].to_vec();
+    let second = ct[b..b + chunk].to_vec();
+    swapped[a..b].copy_from_slice(&second);
+    swapped[b..b + chunk].copy_from_slice(&first);
+    assert!(decrypt_v2_bytes(&swapped, &key).is_err());
+
+    // Extra trailing data.
+    let mut extended = ct.clone();
+    extended.extend_from_slice(&[0u8; 16]);
+    assert!(decrypt_v2_bytes(&extended, &key).is_err());
+}
+
+#[test]
+fn test_v2_two_files_same_key_use_distinct_subkeys() {
+    let salt = generate_salt();
+    let key = derive_key("pw", &salt).unwrap();
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    encrypt_stream_v2(&mut &b"same"[..], &mut a, &key, &salt, 32).unwrap();
+    encrypt_stream_v2(&mut &b"same"[..], &mut b, &key, &salt, 32).unwrap();
+    assert_ne!(a, b);
+}

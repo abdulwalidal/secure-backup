@@ -28,10 +28,11 @@ walkdir = "2"
 fs2 = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["stream"] }
 argon2 = "0.5"
 rand = "0.8"
 hex = "0.4"
+globset = "0.4"
 rusqlite = { version = "0.31", features = ["bundled"] }
 reqwest = { version = "0.12", features = ["json", "blocking"] }
 url = "2"
