@@ -2,6 +2,7 @@ use crate::encryption::{derive_key, encrypt_file, generate_salt};
 use crate::hashing::hash_file;
 use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions};
 use chrono::Utc;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -46,6 +47,76 @@ pub fn get_backups_dir() -> PathBuf {
     }
 }
 
+/// Decides which entries the scanner skips: built-in bloat directories plus user patterns.
+///
+/// User patterns are globs (`*.log`, `build`, `docs/**/*.pdf`). A pattern without `/` is
+/// matched against each entry's name at any depth; a pattern with `/` is matched against the
+/// path relative to the backup source. A trailing `/` is ignored.
+pub struct ExclusionFilter {
+    exclude_common: bool,
+    name_globs: GlobSet,
+    path_globs: GlobSet,
+}
+
+impl ExclusionFilter {
+    pub fn is_excluded(&self, rel_path: &Path, name: &str, is_dir: bool) -> bool {
+        if self.exclude_common {
+            if is_dir && DEFAULT_EXCLUDED_DIRS.contains(&name) {
+                return true;
+            }
+            if !is_dir && DEFAULT_EXCLUDED_FILES.contains(&name) {
+                return true;
+            }
+        }
+        if self.name_globs.is_match(name) {
+            return true;
+        }
+        if !self.path_globs.is_empty() {
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if self.path_globs.is_match(rel.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn build_exclusion_filter(options: Option<&ScanOptions>) -> Result<ExclusionFilter, String> {
+    let exclude_common = options.map(|o| o.exclude_common).unwrap_or(false);
+    let mut names = GlobSetBuilder::new();
+    let mut paths = GlobSetBuilder::new();
+
+    for raw in options
+        .map(|o| o.custom_exclusions.as_slice())
+        .unwrap_or(&[])
+    {
+        let pattern = raw.trim().trim_end_matches(['/', '\\']);
+        if pattern.is_empty() {
+            continue;
+        }
+        let pattern = pattern.replace('\\', "/");
+        let glob = GlobBuilder::new(&pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| format!("Invalid exclusion pattern '{}': {}", raw, e))?;
+        if pattern.contains('/') {
+            paths.add(glob);
+        } else {
+            names.add(glob);
+        }
+    }
+
+    Ok(ExclusionFilter {
+        exclude_common,
+        name_globs: names
+            .build()
+            .map_err(|e| format!("Invalid exclusion patterns: {}", e))?,
+        path_globs: paths
+            .build()
+            .map_err(|e| format!("Invalid exclusion patterns: {}", e))?,
+    })
+}
+
 /// Recursively scans a source directory with configurable exclusion options,
 /// pruning excluded subtrees immediately from recursion to eliminate redundant I/O and hashing.
 pub fn scan_directory_with_options<P: AsRef<Path>>(
@@ -55,10 +126,8 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
     let source_path = source.as_ref();
     let mut files = Vec::new();
 
-    let exclude_common = options.map(|o| o.exclude_common).unwrap_or(false);
-    let custom_exclusions: Vec<String> = options
-        .map(|o| o.custom_exclusions.clone())
-        .unwrap_or_default();
+    let filter = build_exclusion_filter(options)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
     for entry in WalkDir::new(source_path)
         .follow_links(false)
@@ -68,23 +137,12 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
             if entry.path() == source_path {
                 return true;
             }
-
-            let file_name = entry.file_name().to_string_lossy();
-
-            if exclude_common {
-                if entry.file_type().is_dir()
-                    && DEFAULT_EXCLUDED_DIRS.iter().any(|d| *d == file_name)
-                {
-                    return false;
-                }
-                if entry.file_type().is_file()
-                    && DEFAULT_EXCLUDED_FILES.iter().any(|f| *f == file_name)
-                {
-                    return false;
-                }
-            }
-
-            !custom_exclusions.iter().any(|ex| ex.as_str() == file_name)
+            let rel = entry
+                .path()
+                .strip_prefix(source_path)
+                .unwrap_or(entry.path());
+            let name = entry.file_name().to_string_lossy();
+            !filter.is_excluded(rel, &name, entry.file_type().is_dir())
         })
         .filter_map(|e| e.ok())
     {

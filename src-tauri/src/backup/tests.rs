@@ -740,3 +740,43 @@ fn test_back_to_back_plaintext_backups_get_unique_ids() {
     let _ = fs::remove_dir_all(&a.target_directory);
     let _ = fs::remove_dir_all(&b.target_directory);
 }
+
+#[test]
+fn test_glob_exclusions_apply_to_names_and_paths() {
+    use crate::backup::scan_directory_with_options;
+    use crate::models::ScanOptions;
+
+    let dir = fresh_dir("sb_qa_glob_exclusions");
+    fs::create_dir_all(dir.join("docs")).unwrap();
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    fs::write(dir.join("app.log"), b"x").unwrap();
+    fs::write(dir.join("logs").join("deep.log"), b"x").unwrap();
+    fs::write(dir.join("keep.txt"), b"x").unwrap();
+    fs::write(dir.join("docs").join("draft.md"), b"x").unwrap();
+    fs::write(dir.join("README.md"), b"x").unwrap();
+
+    let options = ScanOptions {
+        exclude_common: true,
+        custom_exclusions: vec!["*.log".into(), "docs/*.md".into()],
+    };
+    let mut names: Vec<String> = scan_directory_with_options(&dir, Some(&options))
+        .unwrap()
+        .into_iter()
+        .map(|f| f.relative_path)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["README.md".to_string(), "keep.txt".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_invalid_glob_is_reported() {
+    use crate::backup::build_exclusion_filter;
+    use crate::models::ScanOptions;
+    let options = ScanOptions {
+        exclude_common: false,
+        custom_exclusions: vec!["[unclosed".into()],
+    };
+    let err = build_exclusion_filter(Some(&options)).err().unwrap();
+    assert!(err.contains("Invalid exclusion pattern"));
+}

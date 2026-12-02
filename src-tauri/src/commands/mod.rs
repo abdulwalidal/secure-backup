@@ -1,6 +1,5 @@
 use crate::backup::{
-    create_local_backup_with_options, get_backups_size, list_local_backups, DEFAULT_EXCLUDED_DIRS,
-    DEFAULT_EXCLUDED_FILES,
+    build_exclusion_filter, create_local_backup_with_options, get_backups_size, list_local_backups,
 };
 use crate::models::{
     BackupManifest, BackupResult, CommandResult, FolderInfo, ScanOptions, StorageStats,
@@ -13,6 +12,7 @@ use walkdir::WalkDir;
 pub async fn inspect_folder(
     path: String,
     exclude_common: Option<bool>,
+    custom_exclusions: Option<Vec<String>>,
 ) -> CommandResult<FolderInfo> {
     let join_handle = tauri::async_runtime::spawn_blocking(move || {
         let p = Path::new(&path);
@@ -29,7 +29,12 @@ pub async fn inspect_folder(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
 
-        let exclude = exclude_common.unwrap_or(true);
+        // Same exclusion rules as the real backup, so the preview matches what gets saved.
+        let options = ScanOptions {
+            exclude_common: exclude_common.unwrap_or(true),
+            custom_exclusions: custom_exclusions.unwrap_or_default(),
+        };
+        let filter = build_exclusion_filter(Some(&options))?;
         let mut file_count = 0;
         let mut total_size_bytes = 0;
 
@@ -40,20 +45,9 @@ pub async fn inspect_folder(
                 if entry.path() == p {
                     return true;
                 }
+                let rel = entry.path().strip_prefix(p).unwrap_or(entry.path());
                 let name = entry.file_name().to_string_lossy();
-                if exclude {
-                    if entry.file_type().is_dir()
-                        && DEFAULT_EXCLUDED_DIRS.iter().any(|d| *d == name)
-                    {
-                        return false;
-                    }
-                    if entry.file_type().is_file()
-                        && DEFAULT_EXCLUDED_FILES.iter().any(|f| *f == name)
-                    {
-                        return false;
-                    }
-                }
-                true
+                !filter.is_excluded(rel, &name, entry.file_type().is_dir())
             })
             .filter_map(|e| e.ok())
         {
