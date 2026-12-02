@@ -517,6 +517,14 @@ pub async fn restore_snapshot(
     use std::path::PathBuf;
     use std::str::FromStr;
 
+    if let Err(e) = crate::security::validate_snapshot_id(&snapshot_id) {
+        return CommandResult {
+            success: false,
+            data: None,
+            error: Some(e),
+        };
+    }
+
     // 1. Validate destination path
     let dest_path = PathBuf::from(&destination_dir);
     if !dest_path.exists() {
