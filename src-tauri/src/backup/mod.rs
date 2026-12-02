@@ -84,13 +84,7 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
                 }
             }
 
-            if !custom_exclusions.is_empty()
-                && custom_exclusions.iter().any(|ex| ex.as_str() == file_name)
-            {
-                return false;
-            }
-
-            true
+            !custom_exclusions.iter().any(|ex| ex.as_str() == file_name)
         })
         .filter_map(|e| e.ok())
     {
