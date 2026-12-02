@@ -215,7 +215,7 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
               Cloud Storage Providers
             </h3>
             <p className="text-xs text-zinc-400">
-              Zero-knowledge synchronization with secondary off-site targets
+              Off-site copies of your snapshots (encrypted snapshots stay encrypted)
             </p>
           </div>
         </div>

@@ -57,7 +57,7 @@ const MainApp: React.FC = () => {
   const titles: Record<NavTab, { title: string; subtitle: string }> = {
     dashboard: {
       title: "Dashboard",
-      subtitle: "Zero-knowledge encrypted backups for your personal files & projects.",
+      subtitle: "Client-side encrypted backups for your personal files & projects.",
     },
     backups: {
       title: "Backup History",
