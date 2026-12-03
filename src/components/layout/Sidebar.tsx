@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { LayoutDashboard, History, RotateCcw, Settings, ShieldCheck } from "lucide-react";
 
 export type NavTab = "dashboard" | "backups" | "restore" | "settings";
@@ -14,6 +15,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onTabChange,
   isEncryptedActive = true,
 }) => {
+  const [version, setVersion] = useState<string | null>(null);
+  useEffect(() => {
+    getVersion()
+      .then(setVersion)
+      .catch(() => setVersion(null));
+  }, []);
   const navItems: { id: NavTab; label: string; icon: React.ReactNode }[] = [
     {
       id: "dashboard",
@@ -50,7 +57,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               Secure Backup
             </h1>
             <p className="text-[11px] font-medium text-zinc-400">
-              Zero-Knowledge Vault
+              Encrypted backups
             </p>
           </div>
         </div>
@@ -90,14 +97,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             }`}
           />
           <span className="text-zinc-300 font-medium text-[11px]">
-            AES-256 Engine Ready
+            Client-side encryption on
           </span>
         </div>
         <div className="flex items-center justify-between text-[10px] text-zinc-400">
-          <span>Tauri v2 Core</span>
-          <span className="font-mono bg-zinc-900 px-1.5 py-0.5 rounded text-zinc-400 border border-zinc-800">
-            v0.3.0
-          </span>
+          <span>Open source · MIT</span>
+          {version && (
+            <span className="font-mono bg-zinc-900 px-1.5 py-0.5 rounded text-zinc-400 border border-zinc-800">
+              v{version}
+            </span>
+          )}
         </div>
       </div>
     </aside>
