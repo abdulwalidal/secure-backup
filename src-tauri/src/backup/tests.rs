@@ -690,3 +690,167 @@ fn test_create_local_backup_with_options_respects_exclusions() {
     let _ = fs::remove_dir_all(&test_dir);
     let _ = fs::remove_dir_all(&backup_res.target_directory);
 }
+
+// ---- Regression tests for QA findings ----
+
+fn fresh_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_backup_of_folder_with_double_dot_can_be_deleted() {
+    use crate::backup::delete_local_backup;
+    let parent = fresh_dir("sb_qa_dotdot_parent");
+    let src = parent.join("my..notes");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"a").unwrap();
+    let res = create_local_backup(&src, None).unwrap();
+    assert!(delete_local_backup(&res.backup_id).is_ok());
+    assert!(!std::path::Path::new(&res.target_directory).exists());
+
+    // Legacy IDs that embed ".." inside a name are deletable too; traversal is not.
+    let legacy_id = "20250101_000000_my..notes";
+    let legacy_dir = crate::backup::get_backups_dir().join(legacy_id);
+    fs::create_dir_all(&legacy_dir).unwrap();
+    assert!(delete_local_backup(legacy_id).is_ok());
+    assert!(delete_local_backup("..").is_err());
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn test_blank_passphrase_is_rejected_not_plaintext() {
+    let dir = fresh_dir("sb_qa_blank_passphrase");
+    fs::write(dir.join("secret.txt"), b"top secret").unwrap();
+    let res = create_local_backup(&dir, Some("   "));
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_back_to_back_plaintext_backups_get_unique_ids() {
+    let dir = fresh_dir("sb_qa_unique_ids");
+    fs::write(dir.join("a.txt"), b"a").unwrap();
+    let a = create_local_backup(&dir, None).unwrap();
+    let b = create_local_backup(&dir, None).unwrap();
+    assert_ne!(a.backup_id, b.backup_id);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&a.target_directory);
+    let _ = fs::remove_dir_all(&b.target_directory);
+}
+
+#[test]
+fn test_glob_exclusions_apply_to_names_and_paths() {
+    use crate::backup::scan_directory_with_options;
+    use crate::models::ScanOptions;
+
+    let dir = fresh_dir("sb_qa_glob_exclusions");
+    fs::create_dir_all(dir.join("docs")).unwrap();
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    fs::write(dir.join("app.log"), b"x").unwrap();
+    fs::write(dir.join("logs").join("deep.log"), b"x").unwrap();
+    fs::write(dir.join("keep.txt"), b"x").unwrap();
+    fs::write(dir.join("docs").join("draft.md"), b"x").unwrap();
+    fs::write(dir.join("README.md"), b"x").unwrap();
+
+    let options = ScanOptions {
+        exclude_common: true,
+        custom_exclusions: vec!["*.log".into(), "docs/*.md".into()],
+    };
+    let mut names: Vec<String> = scan_directory_with_options(&dir, Some(&options))
+        .unwrap()
+        .into_iter()
+        .map(|f| f.relative_path)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["README.md".to_string(), "keep.txt".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_invalid_glob_is_reported() {
+    use crate::backup::build_exclusion_filter;
+    use crate::models::ScanOptions;
+    let options = ScanOptions {
+        exclude_common: false,
+        custom_exclusions: vec!["[unclosed".into()],
+    };
+    let err = build_exclusion_filter(Some(&options)).err().unwrap();
+    assert!(err.contains("Invalid exclusion pattern"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unreadable_file_is_skipped_and_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("sb_qa_unreadable");
+    fs::write(dir.join("ok.txt"), b"ok").unwrap();
+    let locked = dir.join("locked.txt");
+    fs::write(&locked, b"no").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can read anything; the scenario only exists for normal users.
+    let readable_anyway = fs::File::open(&locked).is_ok();
+
+    let res = create_local_backup(&dir, Some("pw-unreadable"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    let res = res.unwrap();
+    if !readable_anyway {
+        assert_eq!(res.manifest.total_files, 1);
+        assert_eq!(res.manifest.files[0].relative_path, "ok.txt");
+        assert_eq!(res.skipped.len(), 1);
+        assert_eq!(res.skipped[0].path, "locked.txt");
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&res.target_directory);
+}
+
+#[test]
+fn test_cannot_back_up_the_vault_itself() {
+    let vault = crate::backup::get_backups_dir();
+    fs::create_dir_all(&vault).unwrap();
+    let res = create_local_backup(&vault, None);
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn test_encrypted_backup_uses_streaming_format_and_hashes_content() {
+    let dir = fresh_dir("sb_qa_v2_format");
+    let content: Vec<u8> = (0..(2 * 1024 * 1024 + 123))
+        .map(|i| (i % 253) as u8)
+        .collect();
+    fs::write(dir.join("big.bin"), &content).unwrap();
+    let res = create_local_backup(&dir, Some("v2-pass")).unwrap();
+    let meta = &res.manifest.files[0];
+    assert_eq!(meta.sha256_hash, crate::hashing::hash_bytes(&content));
+    assert_eq!(meta.size_bytes, content.len() as u64);
+    let stored = std::path::Path::new(&res.target_directory)
+        .join("data")
+        .join(meta.stored_filename.as_ref().unwrap());
+    let bytes = fs::read(&stored).unwrap();
+    assert_eq!(&bytes[..8], crate::encryption::MAGIC_HEADER_V2);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&res.target_directory);
+}
+
+#[test]
+fn test_plaintext_catalog_keeps_unique_paths_for_same_named_files() {
+    let dir = fresh_dir("sb_qa_dup_names");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("README.md"), b"top").unwrap();
+    fs::write(dir.join("a").join("README.md"), b"a").unwrap();
+    fs::write(dir.join("b").join("README.md"), b"b").unwrap();
+    let res = create_local_backup(&dir, None).unwrap();
+    let conn = crate::db::get_connection().unwrap();
+    let mut stored: Vec<String> = crate::db::get_snapshot_files(&conn, &res.backup_id)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.stored_filename)
+        .collect();
+    stored.sort();
+    assert_eq!(stored, vec!["README.md", "a/README.md", "b/README.md"]);
+    let _ = crate::backup::delete_local_backup(&res.backup_id);
+    let _ = fs::remove_dir_all(&dir);
+}

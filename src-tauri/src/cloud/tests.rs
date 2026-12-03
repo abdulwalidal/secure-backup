@@ -654,3 +654,169 @@ fn test_simulated_callback_flow() {
         "OAuth callback state mismatch (possible CSRF or forgery attempt)."
     );
 }
+
+// ---- OAuth credential resolution & callback handling ----
+
+use super::gdrive::{
+    describe_oauth_error, html_escape, parse_oauth_callback, resolve_credentials_from,
+    CredentialSource, GOOGLE_DRIVE_SCOPE,
+};
+
+#[test]
+fn test_custom_credentials_override_builtin() {
+    let creds = resolve_credentials_from(
+        Some("custom.apps.googleusercontent.com"),
+        Some("custom-secret"),
+        Some("builtin.apps.googleusercontent.com"),
+        Some("builtin-secret"),
+    )
+    .unwrap();
+    assert_eq!(creds.source, CredentialSource::Custom);
+    assert_eq!(creds.client_id, "custom.apps.googleusercontent.com");
+    assert_eq!(creds.client_secret.as_deref(), Some("custom-secret"));
+}
+
+#[test]
+fn test_builtin_credentials_used_when_no_custom() {
+    let creds = resolve_credentials_from(
+        None,
+        None,
+        Some("builtin.apps.googleusercontent.com"),
+        Some("builtin-secret"),
+    )
+    .unwrap();
+    assert_eq!(creds.source, CredentialSource::Builtin);
+    assert_eq!(creds.client_secret.as_deref(), Some("builtin-secret"));
+}
+
+#[test]
+fn test_blank_values_are_treated_as_missing() {
+    let err = resolve_credentials_from(Some("  "), Some("x"), Some(""), None).unwrap_err();
+    assert!(err.contains("isn't configured"));
+}
+
+#[test]
+fn test_set_custom_credentials_validates_and_disconnects() {
+    let conn = setup_test_db();
+    set_setting(&conn, "gdrive_access_token", "old-token").unwrap();
+
+    let bad = GoogleDriveProvider::set_custom_credentials(&conn, "not-a-client-id", None);
+    assert!(bad.is_err());
+
+    let src = GoogleDriveProvider::set_custom_credentials(
+        &conn,
+        "123-abc.apps.googleusercontent.com",
+        Some("GOCSPX-test"),
+    )
+    .unwrap();
+    assert_eq!(src, CredentialSource::Custom);
+    // Changing the OAuth client must drop tokens issued to the previous client.
+    assert!(crate::db::get_setting(&conn, "gdrive_access_token")
+        .unwrap()
+        .is_none());
+
+    // Clearing reverts to built-in (or missing when the build has none).
+    let src = GoogleDriveProvider::set_custom_credentials(&conn, "", None).unwrap();
+    assert_ne!(src, CredentialSource::Custom);
+}
+
+#[test]
+fn test_parse_oauth_callback_ignores_unrelated_requests() {
+    assert_eq!(parse_oauth_callback("/favicon.ico"), None);
+    assert_eq!(parse_oauth_callback("/"), None);
+
+    let ok = parse_oauth_callback("/?state=abc&code=4%2F0xyz&scope=email").unwrap();
+    assert_eq!(ok.code.as_deref(), Some("4/0xyz"));
+    assert_eq!(ok.state.as_deref(), Some("abc"));
+
+    let denied = parse_oauth_callback("/?error=access_denied&state=abc").unwrap();
+    assert_eq!(denied.error.as_deref(), Some("access_denied"));
+}
+
+#[test]
+fn test_oauth_error_page_is_escaped_and_explained() {
+    assert_eq!(
+        html_escape("<script>alert('x')</script>"),
+        "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
+    );
+    let msg = describe_oauth_error("access_denied");
+    assert!(msg.contains("Testing mode"));
+    assert!(msg.contains("Test users"));
+}
+
+#[test]
+fn test_scopes_are_non_sensitive_only() {
+    let scopes: Vec<&str> = GOOGLE_DRIVE_SCOPE.split(' ').collect();
+    assert_eq!(
+        scopes,
+        vec![
+            "https://www.googleapis.com/auth/drive.file",
+            "openid",
+            "email"
+        ]
+    );
+}
+
+// ---- Drive helper regression tests ----
+
+use super::gdrive::{collect_paginated, escape_drive_q, parse_range_end, plaintext_cloud_name};
+
+#[test]
+fn test_drive_listing_follows_every_page() {
+    // Simulates Drive returning 100 results per page across 3 pages (250 files).
+    let mut calls = 0;
+    let all = collect_paginated(|token| {
+        calls += 1;
+        let (start, next) = match token {
+            None => (0, Some("p2".to_string())),
+            Some("p2") => (100, Some("p3".to_string())),
+            Some("p3") => (200, None),
+            Some(other) => panic!("unexpected token {}", other),
+        };
+        let end = if next.is_some() { start + 100 } else { 250 };
+        Ok(((start..end).collect::<Vec<u32>>(), next))
+    })
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(all.len(), 250);
+    assert_eq!(all[249], 249);
+}
+
+#[test]
+fn test_drive_query_escaping() {
+    assert_eq!(escape_drive_q("O'Brien"), "O\\'Brien");
+    assert_eq!(escape_drive_q("back\\slash"), "back\\\\slash");
+    assert_eq!(escape_drive_q("a\\'b"), "a\\\\\\'b");
+}
+
+#[test]
+fn test_plaintext_cloud_names_are_unique_opaque_and_accepted_at_restore() {
+    let a = plaintext_cloud_name("README.md");
+    let b = plaintext_cloud_name("docs/README.md");
+    assert_ne!(a, b);
+    assert_eq!(a, plaintext_cloud_name("README.md"));
+    assert!(!a.contains("README"));
+    assert!(crate::restore::is_valid_opaque_stored_filename(&a));
+    assert!(!crate::restore::is_valid_opaque_stored_filename(
+        "README.md.bin"
+    ));
+}
+
+#[test]
+fn test_resumable_range_header_parsing() {
+    assert_eq!(parse_range_end("bytes=0-8388607"), Some(8388607));
+    assert_eq!(parse_range_end("garbage"), None);
+}
+
+#[test]
+fn test_http_status_errors_are_retryable() {
+    assert!(GoogleDriveProvider::is_retryable_cloud_error(
+        "Failed to list Google Drive files (429): rate limited"
+    ));
+    assert!(GoogleDriveProvider::is_retryable_cloud_error(
+        "Drive file upload failed (403): {\"reason\": \"userRateLimitExceeded\"}"
+    ));
+    assert!(!GoogleDriveProvider::is_retryable_cloud_error(
+        "Drive file upload failed (401): invalid credentials"
+    ));
+}

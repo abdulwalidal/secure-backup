@@ -26,6 +26,9 @@ pub fn get_db_path() -> Result<PathBuf, String> {
                 .map_err(|e| format!("Failed to create database directory: {}", e))?;
         }
 
+        crate::security::protect_directory(&app_dir)
+            .map_err(|e| format!("Failed to protect database directory: {}", e))?;
+
         Ok(app_dir.join("backup.db"))
     }
 }
@@ -34,6 +37,9 @@ pub fn get_connection() -> Result<Connection, String> {
     let db_path = get_db_path()?;
     let conn = Connection::open(&db_path)
         .map_err(|e| format!("Failed to open SQLite database at {:?}: {}", db_path, e))?;
+
+    crate::security::protect_file(&db_path)
+        .map_err(|e| format!("Failed to protect SQLite database: {}", e))?;
 
     init_db(&conn).map_err(|e| format!("Failed to initialize database schema: {}", e))?;
     Ok(conn)
@@ -154,12 +160,14 @@ pub fn insert_snapshot(
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".to_string());
 
+            // Unencrypted snapshots keep their folder structure, so the full relative path is
+            // the only unique identifier (a bare file name collides across folders).
             let stored_filename = if let Some(ref sf) = file.stored_filename {
                 sf.clone()
             } else if manifest.is_encrypted {
                 format!("{}.enc", original_name)
             } else {
-                original_name
+                file.relative_path.clone()
             };
 
             stmt.execute(params![

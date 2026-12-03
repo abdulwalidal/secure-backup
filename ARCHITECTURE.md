@@ -51,7 +51,8 @@ This document details the system architecture, component boundaries, and securit
 ### Cryptographic Engine (`src-tauri/src/encryption/`)
 - **Key Derivation Function (KDF):** Argon2id (v0x13) with memory cost 19 MiB, 2 iterations, 1 lane, and a 16-byte cryptographically secure random salt generated via OS RNG (`getrandom`).
 - **Authenticated Cipher:** AES-256-GCM (NIST SP 800-38D). Uses unique 12-byte nonces per file and 16-byte GHASH authentication tags.
-- **Binary File Container Format:**
+- **File Payload Format (`SECBKP02`):** streaming, 1 MiB chunks using the STREAM construction with a per-file subkey. See the README "File Payload Format" section. The single-shot `SECBKP01` format below is used for encrypted manifests and is still accepted for older file payloads.
+- **Manifest / Legacy Container Format (`SECBKP01`):**
   ```text
   +------------------+---------------+---------------+--------------------+
   | Magic (8 Bytes)  | Salt (16 B)   | Nonce (12 B)  | Ciphertext + Tag   |
@@ -62,7 +63,8 @@ This document details the system architecture, component boundaries, and securit
 
 ### Backup Engine (`src-tauri/src/backup/`)
 - Traverses directories using non-following symlink semantics to avoid directory traversal vulnerabilities.
-- Calculates streaming SHA-256 digests over 64 KB buffers to avoid memory spikes.
+- Hashes each file while it is encrypted or copied, so the manifest digest always matches exactly what was stored (no window for the file to change between hashing and writing).
+- Applies glob exclusions (`*.log`, `docs/**/*.pdf`), never backs up its own vault, and reports unreadable files instead of aborting.
 - Emits structured `manifest.json` containing file relative paths, sizes, timestamps, and hashes.
 
 ---
@@ -72,7 +74,7 @@ This document details the system architecture, component boundaries, and securit
 | Threat | Risk Assessment | Mitigation |
 | ------ | --------------- | ---------- |
 | Malicious Webview Injection | High | Strict Tauri 2 capabilities configuration. Webview cannot execute shell commands or read raw disk without explicit Rust commands. |
-| Cloud Provider Compromise | High | Client-side zero-knowledge encryption. Cloud storage receives only ciphertext blobs and randomized filenames. Plaintext is never transmitted. |
+| Cloud Provider Compromise | High | Client-side encryption. For encrypted snapshots, cloud storage receives only ciphertext blobs with randomized filenames and an encrypted manifest. Unencrypted snapshots are only uploaded after an explicit confirmation. |
 | Ciphertext Tampering | High | AES-256-GCM authentication tags guarantee that altered or truncated ciphertext files fail decryption immediately. |
 | Passphrase Brute-Force | High | Argon2id key derivation imposes memory and computational hardness against GPU and ASIC cracking attempts. |
 | Unintended Information Leaks | Medium | Zero telemetry, analytics, or third-party network requests. Sensitive memory buffers are scoped and dropped immediately after use. |
