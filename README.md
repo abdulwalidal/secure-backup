@@ -13,7 +13,7 @@ Secure Backup encrypts your folders on your own computer, keeps verified snapsho
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db.svg)](https://tauri.app/)
 
-[Website](https://secure-backup-site.vercel.app) · [Getting started](#getting-started) · [How it works](docs/HOW_IT_WORKS.md) · [Report a bug](https://github.com/abdulwalidal/secure-backup/issues/new/choose)
+[Website](https://awstudios.dev/securebackup) · [Getting started](#getting-started) · [How it works](docs/HOW_IT_WORKS.md) · [Report a bug](https://github.com/abdulwalidal/secure-backup/issues/new/choose)
 
 <img src="docs/screenshots/dashboard.png" alt="Secure Backup dashboard" width="900" />
 

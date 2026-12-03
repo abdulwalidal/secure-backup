@@ -83,7 +83,7 @@ jobs:
 
           ## What's new
 
-          See the full list of changes on the [website](https://secure-backup-site.vercel.app/changelog). Snapshots made with earlier versions can still be restored.
+          See the full list of changes on the [website](https://awstudios.dev/securebackup/changelog). Snapshots made with earlier versions can still be restored.
           NOTES
           sed -i 's/^          //' notes.md
           flags=(--draft --title "Secure Backup ${TAG}" --notes-file notes.md --target "${GITHUB_SHA}")
