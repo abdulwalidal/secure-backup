@@ -576,6 +576,112 @@ fn catalog_says_encrypted(conn: Option<&Connection>, snapshot_id: &str) -> bool 
     .unwrap_or(false)
 }
 
+/// Accumulates per-file results for a restore run.
+struct RestoreTally {
+    restored: usize,
+    skipped: usize,
+    failed: usize,
+    bytes: u64,
+    items: Vec<RestoreFileItem>,
+}
+
+impl RestoreTally {
+    fn new() -> Self {
+        Self {
+            restored: 0,
+            skipped: 0,
+            failed: 0,
+            bytes: 0,
+            items: Vec::new(),
+        }
+    }
+
+    fn fail(&mut self, meta: &FileMetadata, error: String) {
+        self.failed += 1;
+        self.items.push(RestoreFileItem {
+            relative_path: meta.relative_path.clone(),
+            status: "failed".to_string(),
+            size_bytes: meta.size_bytes,
+            error: Some(error),
+            restored_as: None,
+        });
+    }
+
+    fn record(&mut self, meta: &FileMetadata, result: Result<FileRestoreOutcome, String>) {
+        match result {
+            Ok(FileRestoreOutcome::Restored { bytes, renamed_to }) => {
+                self.restored += 1;
+                self.bytes += bytes;
+                self.items.push(RestoreFileItem {
+                    relative_path: meta.relative_path.clone(),
+                    status: "restored".to_string(),
+                    size_bytes: bytes,
+                    error: None,
+                    restored_as: renamed_to.map(|p| p.to_string_lossy().to_string()),
+                });
+            }
+            Ok(FileRestoreOutcome::Skipped { reason }) => {
+                self.skipped += 1;
+                self.items.push(RestoreFileItem {
+                    relative_path: meta.relative_path.clone(),
+                    status: "skipped".to_string(),
+                    size_bytes: meta.size_bytes,
+                    error: Some(reason),
+                    restored_as: None,
+                });
+            }
+            Err(e) => self.fail(meta, e),
+        }
+    }
+
+    fn finish(
+        self,
+        snapshot_id: &str,
+        options: &RestoreOptions,
+        source: RestoreSource,
+        total_files: usize,
+        start: Instant,
+    ) -> RestoreResult {
+        RestoreResult {
+            snapshot_id: snapshot_id.to_string(),
+            destination_directory: options.destination_dir.to_string_lossy().to_string(),
+            source,
+            total_files,
+            files_restored: self.restored,
+            files_skipped: self.skipped,
+            files_failed: self.failed,
+            total_bytes_restored: self.bytes,
+            elapsed_millis: start.elapsed().as_millis(),
+            items: self.items,
+        }
+    }
+}
+
+/// Parses manifest bytes, decrypting them when they carry the SECBKP01 header.
+/// Returns the manifest and whether it was encrypted (i.e. authenticated by the passphrase).
+fn load_manifest_bytes(
+    bytes: &[u8],
+    expect_encrypted: bool,
+    passphrase: Option<&str>,
+) -> Result<(BackupManifest, bool), String> {
+    if expect_encrypted || bytes.starts_with(crate::encryption::MAGIC_HEADER) {
+        let pw = passphrase
+            .ok_or_else(|| "Passphrase required to decrypt backup manifest.".to_string())?;
+        let mut decrypted =
+            crate::encryption::decrypt_archive_payload(bytes, pw).map_err(|_| {
+                "Manifest decryption failed: invalid passphrase or corrupted data.".to_string()
+            })?;
+        let parsed = serde_json::from_slice(&decrypted)
+            .map_err(|e| format!("Failed to parse decrypted manifest JSON: {}", e));
+        decrypted.zeroize();
+        Ok((parsed?, true))
+    } else {
+        let parsed = serde_json::from_slice(bytes)
+            .map_err(|e| format!("Failed to parse manifest JSON: {}", e))?;
+        Ok((parsed, false))
+    }
+}
+
 /// Restores a snapshot from the local backup storage directory.
 pub fn restore_local_snapshot(
     snapshot_id: &str,
@@ -586,7 +692,7 @@ pub fn restore_local_snapshot(
     let backups_base = crate::backup::get_backups_dir();
     let snapshot_dir = backups_base.join(snapshot_id);
 
-    if !snapshot_dir.exists() {
+    if !snapshot_dir.is_dir() {
         return Err(format!(
             "Local snapshot folder for '{}' not found at {:?}. If this was created on another machine, use Google Drive restore.",
             snapshot_id, snapshot_dir
@@ -596,43 +702,18 @@ pub fn restore_local_snapshot(
     let enc_manifest_path = snapshot_dir.join("manifest.json.enc");
     let manifest_path = snapshot_dir.join("manifest.json");
 
-    let manifest_was_encrypted = enc_manifest_path.exists()
-        || fs::read(&manifest_path)
-            .map(|b| b.starts_with(crate::encryption::MAGIC_HEADER))
-            .unwrap_or(false);
-    let manifest: BackupManifest = if enc_manifest_path.exists() {
-        let pw = options
-            .passphrase
-            .ok_or_else(|| "Passphrase required to decrypt backup manifest.".to_string())?;
-        let enc_bytes = fs::read(&enc_manifest_path).map_err(|e| {
+    let (manifest, manifest_was_encrypted) = if enc_manifest_path.exists() {
+        let bytes = fs::read(&enc_manifest_path).map_err(|e| {
             format!(
                 "Failed to read encrypted manifest {:?}: {}",
                 enc_manifest_path, e
             )
         })?;
-        let decrypted_bytes =
-            crate::encryption::decrypt_archive_payload(&enc_bytes, pw).map_err(|_| {
-                "Manifest decryption failed: invalid passphrase or corrupted data.".to_string()
-            })?;
-        serde_json::from_slice(&decrypted_bytes)
-            .map_err(|e| format!("Failed to parse decrypted manifest JSON: {}", e))?
+        load_manifest_bytes(&bytes, true, options.passphrase)?
     } else if manifest_path.exists() {
-        let raw_bytes = fs::read(&manifest_path)
+        let bytes = fs::read(&manifest_path)
             .map_err(|e| format!("Failed to read manifest {:?}: {}", manifest_path, e))?;
-        if raw_bytes.starts_with(crate::encryption::MAGIC_HEADER) {
-            let pw = options
-                .passphrase
-                .ok_or_else(|| "Passphrase required to decrypt backup manifest.".to_string())?;
-            let decrypted_bytes = crate::encryption::decrypt_archive_payload(&raw_bytes, pw)
-                .map_err(|_| {
-                    "Manifest decryption failed: invalid passphrase or corrupted data.".to_string()
-                })?;
-            serde_json::from_slice(&decrypted_bytes)
-                .map_err(|e| format!("Failed to parse decrypted manifest JSON: {}", e))?
-        } else {
-            serde_json::from_slice(&raw_bytes)
-                .map_err(|e| format!("Failed to parse manifest JSON: {}", e))?
-        }
+        load_manifest_bytes(&bytes, false, options.passphrase)?
     } else {
         return Err(format!(
             "Snapshot manifest not found at {:?}.",
@@ -657,93 +738,61 @@ pub fn restore_local_snapshot(
         options.passphrase.is_some(),
     )?;
 
-    let mut files_restored = 0;
-    let mut files_skipped = 0;
-    let mut files_failed = 0;
-    let mut total_bytes_restored = 0u64;
-    let mut items = Vec::new();
+    let mut tally = RestoreTally::new();
     let mut cached_key: Option<CachedKey> = None;
-
     let data_dir = snapshot_dir.join("data");
 
     for file_meta in &manifest.files {
-        // Validate target path
         let dest_path = match validate_and_resolve_destination(
             options.destination_dir,
             &file_meta.relative_path,
         ) {
             Ok(p) => p,
             Err(e) => {
-                files_failed += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "failed".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(e),
-                });
+                tally.fail(file_meta, e);
                 continue;
             }
         };
 
         // Locate source file on disk
-        let mut invalid_stored_filename_error = None;
         let mut src_file_path = None;
-
         if let Some(ref stored_name) = file_meta.stored_filename {
             if !is_valid_opaque_stored_filename(stored_name) {
-                invalid_stored_filename_error = Some(format!(
-                    "Invalid or malicious stored_filename in manifest: '{}'",
-                    stored_name
-                ));
-            } else {
-                let candidate = data_dir.join(stored_name);
-                if candidate.exists() {
-                    src_file_path = Some(candidate);
-                }
+                tally.fail(
+                    file_meta,
+                    format!(
+                        "Invalid or malicious stored_filename in manifest: '{}'",
+                        stored_name
+                    ),
+                );
+                continue;
+            }
+            let candidate = data_dir.join(stored_name);
+            if candidate.is_file() {
+                src_file_path = Some(candidate);
             }
         }
 
-        if let Some(err) = invalid_stored_filename_error {
-            files_failed += 1;
-            items.push(RestoreFileItem {
-                restored_as: None,
-                relative_path: file_meta.relative_path.clone(),
-                status: "failed".to_string(),
-                size_bytes: file_meta.size_bytes,
-                error: Some(err),
-            });
-            continue;
-        }
-
-        // If not found via stored_filename (e.g. legacy backup), use legacy candidates
-        let src_file_path = match src_file_path {
-            Some(p) => Some(p),
-            None => {
-                let candidates = [
-                    data_dir.join(format!("{}.enc", file_meta.relative_path)),
-                    data_dir.join(&file_meta.relative_path),
-                    snapshot_dir.join(format!("{}.enc", file_meta.relative_path)),
-                    snapshot_dir.join(&file_meta.relative_path),
-                ];
-                candidates.into_iter().find(|p| p.exists())
-            }
-        };
-
-        let src_path = match src_file_path {
+        // Legacy backups (before opaque names): the relative path was already validated above.
+        let src_path = match src_file_path.or_else(|| {
+            [
+                data_dir.join(format!("{}.enc", file_meta.relative_path)),
+                data_dir.join(&file_meta.relative_path),
+                snapshot_dir.join(format!("{}.enc", file_meta.relative_path)),
+                snapshot_dir.join(&file_meta.relative_path),
+            ]
+            .into_iter()
+            .find(|p| p.is_file() && p.starts_with(&snapshot_dir))
+        }) {
             Some(p) => p,
             None => {
-                files_failed += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "failed".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(format!(
+                tally.fail(
+                    file_meta,
+                    format!(
                         "Source backup file missing on disk for '{}'",
                         file_meta.relative_path
-                    )),
-                });
+                    ),
+                );
                 continue;
             }
         };
@@ -751,19 +800,15 @@ pub fn restore_local_snapshot(
         let reader = match File::open(&src_path) {
             Ok(f) => BufReader::new(f),
             Err(e) => {
-                files_failed += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "failed".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(format!("Failed to read source file {:?}: {}", src_path, e)),
-                });
+                tally.fail(
+                    file_meta,
+                    format!("Failed to read source file {:?}: {}", src_path, e),
+                );
                 continue;
             }
         };
 
-        match restore_single_from_reader(
+        let res = restore_single_from_reader(
             reader,
             file_meta,
             manifest.is_encrypted,
@@ -771,66 +816,31 @@ pub fn restore_local_snapshot(
             options.conflict_policy,
             &mut cached_key,
             options.passphrase,
-        ) {
-            Ok(FileRestoreOutcome::Restored { bytes, renamed_to }) => {
-                files_restored += 1;
-                total_bytes_restored += bytes;
-                items.push(RestoreFileItem {
-                    restored_as: renamed_to.map(|p| p.to_string_lossy().to_string()),
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "restored".to_string(),
-                    size_bytes: bytes,
-                    error: None,
-                });
-            }
-            Ok(FileRestoreOutcome::Skipped { reason }) => {
-                files_skipped += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "skipped".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(reason),
-                });
-            }
-            Err(err) => {
-                files_failed += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "failed".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(err),
-                });
-            }
-        }
+        );
+        tally.record(file_meta, res);
     }
 
     cached_key.zeroize();
-
-    Ok(RestoreResult {
-        snapshot_id: snapshot_id.to_string(),
-        destination_directory: options.destination_dir.to_string_lossy().to_string(),
-        source: RestoreSource::Local,
-        total_files: manifest.files.len(),
-        files_restored,
-        files_skipped,
-        files_failed,
-        total_bytes_restored,
-        elapsed_millis: start_time.elapsed().as_millis(),
-        items,
-    })
+    Ok(tally.finish(
+        snapshot_id,
+        options,
+        RestoreSource::Local,
+        manifest.files.len(),
+        start_time,
+    ))
 }
 
-/// Restores a snapshot directly from Google Drive cloud storage without storing
-/// unencrypted intermediate files on disk.
+/// Restores a snapshot directly from Google Drive. Each payload is streamed to a temporary
+/// file next to its destination (ciphertext for encrypted snapshots), then decrypted and
+/// verified; nothing is held fully in memory.
 pub fn restore_cloud_snapshot(
     conn: &Connection,
     snapshot_id: &str,
     options: &RestoreOptions,
 ) -> Result<RestoreResult, String> {
     let start_time = Instant::now();
-    let access_token = GoogleDriveProvider::get_valid_access_token(conn)?;
+    crate::security::validate_snapshot_id(snapshot_id)?;
+    let mut access_token = GoogleDriveProvider::get_valid_access_token(conn)?;
 
     // 1. Locate the vault and the snapshot folder
     let vault_id = GoogleDriveProvider::find_vault_id(&access_token)?.ok_or_else(|| {
@@ -845,54 +855,37 @@ pub fn restore_cloud_snapshot(
                 )
             })?;
 
-    // 3. List files inside snapshot folder
+    // 2. All files in the snapshot folder (paginated)
     let children = GoogleDriveProvider::list_children(&access_token, &snapshot_folder_id, None)?;
+    let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (id, name) in &children {
+        by_name.entry(name.as_str()).or_insert(id.as_str());
+    }
 
-    // 4. Download manifest (check manifest.json.enc first, then manifest.json)
-    let enc_manifest_file = children
-        .iter()
-        .find(|(_, name)| name == "manifest.json.enc");
-    let plain_manifest_file = children.iter().find(|(_, name)| name == "manifest.json");
-
-    let (manifest_file_id, is_enc_filename) = match (enc_manifest_file, plain_manifest_file) {
-        (Some((id, _)), _) => (id, true),
-        (None, Some((id, _))) => (id, false),
+    // 3. Manifest (encrypted one preferred)
+    let (manifest_file_id, is_enc_filename) = match (
+        by_name.get("manifest.json.enc"),
+        by_name.get("manifest.json"),
+    ) {
+        (Some(id), _) => (*id, true),
+        (None, Some(id)) => (*id, false),
         (None, None) => {
             return Err(format!(
-                "No manifest found in Google Drive snapshot '{}'.",
+                "No manifest found in Google Drive snapshot '{}'. The upload may be incomplete.",
                 snapshot_id
             ));
         }
     };
-
     let manifest_bytes = GoogleDriveProvider::download_file_bytes(&access_token, manifest_file_id)?;
-    let manifest_was_encrypted =
-        is_enc_filename || manifest_bytes.starts_with(crate::encryption::MAGIC_HEADER);
+    let (manifest, manifest_was_encrypted) =
+        load_manifest_bytes(&manifest_bytes, is_enc_filename, options.passphrase)?;
 
-    let manifest: BackupManifest =
-        if is_enc_filename || manifest_bytes.starts_with(crate::encryption::MAGIC_HEADER) {
-            let pw = options.passphrase.ok_or_else(|| {
-                "Passphrase required to decrypt remote backup manifest.".to_string()
-            })?;
-            let decrypted_bytes = crate::encryption::decrypt_archive_payload(&manifest_bytes, pw)
-                .map_err(|_| {
-                "Manifest decryption failed: invalid passphrase or corrupted data.".to_string()
-            })?;
-            serde_json::from_slice(&decrypted_bytes)
-                .map_err(|e| format!("Failed to parse decrypted manifest JSON: {}", e))?
-        } else {
-            serde_json::from_slice(&manifest_bytes)
-                .map_err(|e| format!("Failed to parse remote manifest.json: {}", e))?
-        };
-
-    // Prevent manifest substitution attacks
     if manifest.id != snapshot_id {
         return Err(format!(
             "Manifest snapshot ID mismatch: expected '{}', found '{}'. Possible manifest substitution attack detected.",
             snapshot_id, manifest.id
         ));
     }
-
     check_manifest_downgrade(
         snapshot_id,
         &manifest,
@@ -901,172 +894,141 @@ pub fn restore_cloud_snapshot(
         options.passphrase.is_some(),
     )?;
 
-    let mut files_restored = 0;
-    let mut files_skipped = 0;
-    let mut files_failed = 0;
-    let mut total_bytes_restored = 0u64;
-    let mut items = Vec::new();
+    let mut tally = RestoreTally::new();
     let mut cached_key: Option<CachedKey> = None;
 
     for file_meta in &manifest.files {
-        // Validate destination path
         let dest_path = match validate_and_resolve_destination(
             options.destination_dir,
             &file_meta.relative_path,
         ) {
             Ok(p) => p,
             Err(e) => {
-                files_failed += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "failed".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(e),
-                });
+                tally.fail(file_meta, e);
                 continue;
             }
         };
 
-        // Locate remote file object in Google Drive
-        let remote_file_id = if let Some(ref stored_name) = file_meta.stored_filename {
-            if !is_valid_opaque_stored_filename(stored_name) {
-                files_failed += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "failed".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(format!(
-                        "Invalid or malicious stored_filename in manifest: '{}'",
-                        stored_name
-                    )),
-                });
-                continue;
-            }
-            // Direct lookup by opaque stored_filename
-            children
-                .iter()
-                .find(|(_, name)| name == stored_name)
-                .map(|(id, _)| id.clone())
-        } else {
-            None
-        };
-
-        let remote_file_id = match remote_file_id {
-            Some(id) => id,
-            None => {
-                // Clearly separated legacy fallback: match by candidate filenames
-                let original_name = Path::new(&file_meta.relative_path)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".to_string());
-
-                let candidates = if manifest.is_encrypted {
-                    vec![
-                        format!("{}.enc", original_name),
-                        format!("{}.enc", file_meta.relative_path),
-                        original_name.clone(),
-                    ]
-                } else {
-                    vec![original_name.clone(), file_meta.relative_path.clone()]
-                };
-
-                match children.iter().find(|(_, name)| candidates.contains(name)) {
-                    Some((id, _)) => id.clone(),
-                    None => {
-                        files_failed += 1;
-                        items.push(RestoreFileItem {
-                            restored_as: None,
-                            relative_path: file_meta.relative_path.clone(),
-                            status: "failed".to_string(),
-                            size_bytes: file_meta.size_bytes,
-                            error: Some(format!(
-                                "Remote file object missing in cloud snapshot for '{}'",
-                                file_meta.relative_path
-                            )),
-                        });
-                        continue;
-                    }
-                }
-            }
-        };
-
-        // Download directly into memory
-        let file_bytes =
-            match GoogleDriveProvider::download_file_bytes(&access_token, &remote_file_id) {
-                Ok(b) => b,
-                Err(e) => {
-                    files_failed += 1;
-                    items.push(RestoreFileItem {
-                        restored_as: None,
-                        relative_path: file_meta.relative_path.clone(),
-                        status: "failed".to_string(),
-                        size_bytes: file_meta.size_bytes,
-                        error: Some(format!("Failed to download file from Google Drive: {}", e)),
-                    });
+        // Cheap conflict pre-check, so skipped files are not downloaded at all.
+        if dest_path.exists() {
+            match options.conflict_policy {
+                ConflictPolicy::Skip => {
+                    tally.record(
+                        file_meta,
+                        Ok(FileRestoreOutcome::Skipped {
+                            reason: "File already exists in destination".to_string(),
+                        }),
+                    );
                     continue;
                 }
-            };
-
-        // Decrypt, verify, and write
-        match restore_single_payload(
-            &file_bytes,
-            file_meta,
-            manifest.is_encrypted,
-            &dest_path,
-            options.conflict_policy,
-            &mut cached_key,
-            options.passphrase,
-        ) {
-            Ok(FileRestoreOutcome::Restored { bytes, renamed_to }) => {
-                files_restored += 1;
-                total_bytes_restored += bytes;
-                items.push(RestoreFileItem {
-                    restored_as: renamed_to.map(|p| p.to_string_lossy().to_string()),
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "restored".to_string(),
-                    size_bytes: bytes,
-                    error: None,
-                });
-            }
-            Ok(FileRestoreOutcome::Skipped { reason }) => {
-                files_skipped += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "skipped".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(reason),
-                });
-            }
-            Err(err) => {
-                files_failed += 1;
-                items.push(RestoreFileItem {
-                    restored_as: None,
-                    relative_path: file_meta.relative_path.clone(),
-                    status: "failed".to_string(),
-                    size_bytes: file_meta.size_bytes,
-                    error: Some(err),
-                });
+                ConflictPolicy::Fail => {
+                    tally.fail(
+                        file_meta,
+                        format!("Destination file already exists: {:?}", dest_path),
+                    );
+                    continue;
+                }
+                _ => {}
             }
         }
+
+        // Locate the remote object
+        let remote_file_id = if let Some(ref stored_name) = file_meta.stored_filename {
+            if !is_valid_opaque_stored_filename(stored_name) {
+                tally.fail(
+                    file_meta,
+                    format!(
+                        "Invalid or malicious stored_filename in manifest: '{}'",
+                        stored_name
+                    ),
+                );
+                continue;
+            }
+            by_name.get(stored_name.as_str()).map(|s| s.to_string())
+        } else {
+            // Legacy uploads named files after their original file name.
+            let original_name = Path::new(&file_meta.relative_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let candidates = if manifest.is_encrypted {
+                vec![format!("{}.enc", original_name), original_name]
+            } else {
+                vec![original_name]
+            };
+            candidates
+                .iter()
+                .find_map(|c| by_name.get(c.as_str()).map(|s| s.to_string()))
+        };
+
+        let Some(remote_file_id) = remote_file_id else {
+            tally.fail(
+                file_meta,
+                format!(
+                    "Remote file object missing in cloud snapshot for '{}'",
+                    file_meta.relative_path
+                ),
+            );
+            continue;
+        };
+
+        // Download into a temporary file beside the destination
+        let parent = match dest_path.parent() {
+            Some(p) => p.to_path_buf(),
+            None => {
+                tally.fail(file_meta, "Invalid destination path".to_string());
+                continue;
+            }
+        };
+        if let Err(e) = fs::create_dir_all(&parent) {
+            tally.fail(
+                file_meta,
+                format!("Failed to create parent directory {:?}: {}", parent, e),
+            );
+            continue;
+        }
+        let download_tmp = parent.join(format!(".sbdl-{:016x}", rand::random::<u64>()));
+
+        match GoogleDriveProvider::get_valid_access_token(conn) {
+            Ok(t) => access_token = t,
+            Err(e) => {
+                tally.fail(file_meta, e);
+                continue;
+            }
+        }
+        let res = GoogleDriveProvider::download_file_to_path(
+            &access_token,
+            &remote_file_id,
+            &download_tmp,
+        )
+        .map_err(|e| format!("Failed to download file from Google Drive: {}", e))
+        .and_then(|_| {
+            let reader = BufReader::new(
+                File::open(&download_tmp)
+                    .map_err(|e| format!("Failed to open downloaded file: {}", e))?,
+            );
+            restore_single_from_reader(
+                reader,
+                file_meta,
+                manifest.is_encrypted,
+                &dest_path,
+                options.conflict_policy,
+                &mut cached_key,
+                options.passphrase,
+            )
+        });
+        let _ = fs::remove_file(&download_tmp);
+        tally.record(file_meta, res);
     }
 
     cached_key.zeroize();
-
-    Ok(RestoreResult {
-        snapshot_id: snapshot_id.to_string(),
-        destination_directory: options.destination_dir.to_string_lossy().to_string(),
-        source: RestoreSource::GoogleDrive,
-        total_files: manifest.files.len(),
-        files_restored,
-        files_skipped,
-        files_failed,
-        total_bytes_restored,
-        elapsed_millis: start_time.elapsed().as_millis(),
-        items,
-    })
+    Ok(tally.finish(
+        snapshot_id,
+        options,
+        RestoreSource::GoogleDrive,
+        manifest.files.len(),
+        start_time,
+    ))
 }
 
 /// Tests unlocking an encrypted backup snapshot by verifying the passphrase against

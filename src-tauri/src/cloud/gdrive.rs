@@ -215,8 +215,19 @@ pub fn parse_oauth_callback(request_path: &str) -> Option<OAuthCallbackParams> {
 // ---------------------------------------------------------------------------
 
 const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
 pub const VAULT_FOLDER_NAME: &str = "Secure Backup Vault";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+/// Files up to this size use a single multipart request (Google's documented limit).
+pub const SIMPLE_UPLOAD_LIMIT: u64 = 5 * 1024 * 1024;
+/// Resumable upload chunk size; Google requires a multiple of 256 KiB.
+pub const RESUMABLE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// What to upload: an in-memory payload (manifests) or a file streamed from disk.
+pub enum UploadSource<'a> {
+    Bytes(&'a [u8]),
+    File(&'a std::path::Path),
+}
 
 #[derive(Deserialize)]
 struct DriveFileEntry {
@@ -230,6 +241,11 @@ struct DriveFileListPage {
     #[serde(default)]
     files: Vec<DriveFileEntry>,
     next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreatedFile {
+    id: String,
 }
 
 /// Escapes a value for use inside single quotes in a Drive `q` query.
@@ -255,19 +271,6 @@ where
     Err("Google Drive listing did not finish (too many pages).".to_string())
 }
 
-fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, String> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        // Resumable uploads answer 308 without a Location header; never treat it as a redirect.
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(t) = timeout {
-        builder = builder.timeout(t);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {}", e))
-}
-
 /// Opaque, deterministic Drive name for a file of an unencrypted snapshot.
 /// Unique per relative path, so same-named files in different folders never collide,
 /// and stable across re-syncs so partial uploads can resume.
@@ -283,6 +286,19 @@ fn http_error(context: &str, res: reqwest::blocking::Response) -> String {
     let code = res.status().as_u16();
     let body: String = res.text().unwrap_or_default().chars().take(800).collect();
     format!("{} ({}): {}", context, code, body)
+}
+
+fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        // Resumable uploads answer 308 without a Location header; never treat it as a redirect.
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {}", e))
 }
 
 impl GoogleDriveProvider {
@@ -884,20 +900,69 @@ impl GoogleDriveProvider {
         false
     }
 
-    /// Uploads a single file using Google Drive REST API v3 Multipart Upload.
-    pub fn upload_file_multipart(
+    /// Uploads one file into `parent_id`. Small payloads use a multipart request; files
+    /// larger than 5 MB use a resumable session sent in 8 MB chunks, so memory use stays flat.
+    /// The uploaded size is verified afterwards (verification failures never re-upload).
+    pub fn upload_file(
+        access_token: &str,
+        parent_id: &str,
+        file_name: &str,
+        source: UploadSource<'_>,
+        mime_type: &str,
+    ) -> Result<String, String> {
+        let (file_id, size) = match source {
+            UploadSource::Bytes(bytes) => (
+                Self::upload_multipart(access_token, parent_id, file_name, bytes, mime_type)?,
+                bytes.len() as u64,
+            ),
+            UploadSource::File(path) => {
+                let size = std::fs::metadata(path)
+                    .map_err(|e| format!("Failed to stat {:?}: {}", path, e))?
+                    .len();
+                if size <= SIMPLE_UPLOAD_LIMIT {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| format!("Failed to read {:?}: {}", path, e))?;
+                    (
+                        Self::upload_multipart(
+                            access_token,
+                            parent_id,
+                            file_name,
+                            &bytes,
+                            mime_type,
+                        )?,
+                        size,
+                    )
+                } else {
+                    (
+                        Self::upload_resumable(
+                            access_token,
+                            parent_id,
+                            file_name,
+                            path,
+                            size,
+                            mime_type,
+                        )?,
+                        size,
+                    )
+                }
+            }
+        };
+        Self::verify_remote_file(access_token, &file_id, size)?;
+        Ok(file_id)
+    }
+
+    fn upload_multipart(
         access_token: &str,
         parent_id: &str,
         file_name: &str,
         file_bytes: &[u8],
         mime_type: &str,
     ) -> Result<String, String> {
-        let retry_config = RetryConfig::default();
         execute_with_retry(
-            &retry_config,
-            "upload_file_multipart",
+            &RetryConfig::default(),
+            "upload_multipart",
             || {
-                Self::upload_file_multipart_inner(
+                Self::upload_multipart_once(
                     access_token,
                     parent_id,
                     file_name,
@@ -909,51 +974,35 @@ impl GoogleDriveProvider {
         )
     }
 
-    fn upload_file_multipart_inner(
+    fn upload_multipart_once(
         access_token: &str,
         parent_id: &str,
         file_name: &str,
         file_bytes: &[u8],
         mime_type: &str,
     ) -> Result<String, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-        let boundary = "-------SecureBackupBoundary123456789";
-
-        #[derive(Serialize)]
-        struct MetadataReq<'a> {
-            name: &'a str,
-            parents: Vec<&'a str>,
-        }
-
-        let meta = MetadataReq {
-            name: file_name,
-            parents: vec![parent_id],
-        };
+        let client = http_client(Some(Duration::from_secs(120)))?;
+        // A random boundary can never collide with file content by accident.
+        let boundary = format!("SecureBackupBoundary{}", uuid::Uuid::new_v4().simple());
         let meta_json =
-            serde_json::to_string(&meta).map_err(|e| format!("Serialization error: {}", e))?;
+            serde_json::json!({ "name": file_name, "parents": [parent_id] }).to_string();
 
-        let mut body: Vec<u8> = Vec::new();
-        // Part 1: Metadata
+        let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 512);
         body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
         body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
         body.extend_from_slice(meta_json.as_bytes());
         body.extend_from_slice(b"\r\n");
-
-        // Part 2: Media payload
         body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
         body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", mime_type).as_bytes());
         body.extend_from_slice(file_bytes);
         body.extend_from_slice(b"\r\n");
-
-        // End boundary
         body.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
 
         let res = client
-            .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+            .post(format!(
+                "{}?uploadType=multipart&fields=id",
+                DRIVE_UPLOAD_URL
+            ))
             .bearer_auth(access_token)
             .header(
                 "Content-Type",
@@ -966,20 +1015,147 @@ impl GoogleDriveProvider {
         if !res.status().is_success() {
             return Err(http_error("Drive file upload failed", res));
         }
-
-        #[derive(Deserialize)]
-        struct UploadedFileRes {
-            id: String,
-        }
-
-        let file_res: UploadedFileRes = res
+        let created: CreatedFile = res
             .json()
             .map_err(|e| format!("Failed to parse upload response JSON: {}", e))?;
+        Ok(created.id)
+    }
 
-        // Post-upload size and existence verification
-        Self::verify_remote_file(access_token, &file_res.id, file_bytes.len() as u64)?;
+    fn upload_resumable(
+        access_token: &str,
+        parent_id: &str,
+        file_name: &str,
+        path: &std::path::Path,
+        size: u64,
+        mime_type: &str,
+    ) -> Result<String, String> {
+        use std::io::{Seek, SeekFrom};
 
-        Ok(file_res.id)
+        let client = http_client(Some(Duration::from_secs(300)))?;
+        let meta = serde_json::json!({ "name": file_name, "parents": [parent_id] });
+
+        // 1. Open an upload session.
+        let session_url = execute_with_retry(
+            &RetryConfig::default(),
+            "upload_resumable_init",
+            || {
+                let res = client
+                    .post(format!(
+                        "{}?uploadType=resumable&fields=id",
+                        DRIVE_UPLOAD_URL
+                    ))
+                    .bearer_auth(access_token)
+                    .header("X-Upload-Content-Type", mime_type)
+                    .header("X-Upload-Content-Length", size.to_string())
+                    .json(&meta)
+                    .send()
+                    .map_err(|e| format!("Failed to start resumable upload: {}", e))?;
+                if !res.status().is_success() {
+                    return Err(http_error("Failed to start resumable upload", res));
+                }
+                res.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .ok_or_else(|| "Google Drive did not return an upload session URL.".to_string())
+            },
+            |err| Self::is_retryable_cloud_error(err),
+        )?;
+
+        // 2. Send the file in chunks, resuming from whatever the server confirms.
+        let mut file =
+            std::fs::File::open(path).map_err(|e| format!("Failed to open {:?}: {}", path, e))?;
+        let mut buf = vec![0u8; RESUMABLE_CHUNK_SIZE];
+        let mut offset: u64 = 0;
+        let retry = RetryConfig::default();
+        let mut failures: u32 = 0;
+
+        loop {
+            let want = std::cmp::min(RESUMABLE_CHUNK_SIZE as u64, size - offset) as usize;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("Failed to seek {:?}: {}", path, e))?;
+            let n = crate::encryption::read_full(&mut file, &mut buf[..want])
+                .map_err(|e| format!("Failed to read {:?}: {}", path, e))?;
+            if n != want {
+                return Err(format!("{:?} changed size during upload.", path));
+            }
+            let end = offset + n as u64 - 1;
+
+            let attempt = client
+                .put(&session_url)
+                .header(
+                    "Content-Range",
+                    format!("bytes {}-{}/{}", offset, end, size),
+                )
+                .body(buf[..n].to_vec())
+                .send();
+
+            let outcome = match attempt {
+                Ok(res) => Self::interpret_resumable_response(res)?,
+                Err(e) => ResumableStatus::Interrupted(format!("Chunk upload failed: {}", e)),
+            };
+
+            match outcome {
+                ResumableStatus::Done(id) => return Ok(id),
+                ResumableStatus::Incomplete(next) => {
+                    offset = next;
+                    failures = 0;
+                }
+                ResumableStatus::Interrupted(err) => {
+                    failures += 1;
+                    if failures >= retry.max_attempts + 2 {
+                        return Err(err);
+                    }
+                    std::thread::sleep(retry.delay_for_attempt(failures - 1));
+                    // Ask the server how much it actually received, then resume from there.
+                    let status = client
+                        .put(&session_url)
+                        .header("Content-Range", format!("bytes */{}", size))
+                        .header("Content-Length", "0")
+                        .send();
+                    if let Ok(res) = status {
+                        match Self::interpret_resumable_response(res)? {
+                            ResumableStatus::Done(id) => return Ok(id),
+                            ResumableStatus::Incomplete(next) => offset = next,
+                            ResumableStatus::Interrupted(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn interpret_resumable_response(
+        res: reqwest::blocking::Response,
+    ) -> Result<ResumableStatus, String> {
+        let code = res.status().as_u16();
+        if res.status().is_success() {
+            let created: CreatedFile = res
+                .json()
+                .map_err(|e| format!("Failed to parse upload response JSON: {}", e))?;
+            return Ok(ResumableStatus::Done(created.id));
+        }
+        if code == 308 {
+            let next = res
+                .headers()
+                .get(reqwest::header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_range_end)
+                .map(|end| end + 1)
+                .unwrap_or(0);
+            return Ok(ResumableStatus::Incomplete(next));
+        }
+        if code == 404 || code == 410 {
+            return Err(
+                "The Google Drive upload session expired. Please run sync again.".to_string(),
+            );
+        }
+        let err = http_error("Chunk upload failed", res);
+        if Self::is_retryable_cloud_error(&err) {
+            Ok(ResumableStatus::Interrupted(err))
+        } else {
+            Err(err)
+        }
     }
 
     /// Verifies that a file uploaded to Google Drive exists and its byte size matches the local payload.
@@ -988,9 +1164,8 @@ impl GoogleDriveProvider {
         file_id: &str,
         expected_size: u64,
     ) -> Result<bool, String> {
-        let retry_config = RetryConfig::default();
         execute_with_retry(
-            &retry_config,
+            &RetryConfig::default(),
             "verify_remote_file",
             || Self::verify_remote_file_inner(access_token, file_id, expected_size),
             |err| Self::is_retryable_cloud_error(err),
@@ -1002,63 +1177,40 @@ impl GoogleDriveProvider {
         file_id: &str,
         expected_size: u64,
     ) -> Result<bool, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-        let url = format!(
-            "https://www.googleapis.com/drive/v3/files/{}?fields=id,name,size,trashed",
-            file_id
-        );
-
-        let res = client
-            .get(&url)
-            .bearer_auth(access_token)
-            .send()
-            .map_err(|e| format!("File verification request failed: {}", e))?;
-
-        if !res.status().is_success() {
-            return Err(http_error("Failed to fetch metadata for verification", res));
-        }
-
         #[derive(Deserialize)]
-        #[allow(dead_code)]
-        struct RemoteFileMeta {
-            id: String,
-            name: Option<String>,
+        struct SizeRes {
             size: Option<String>,
-            trashed: Option<bool>,
         }
-
-        let meta: RemoteFileMeta = res
+        let client = http_client(Some(Duration::from_secs(30)))?;
+        let res = client
+            .get(format!(
+                "{}/{}",
+                DRIVE_FILES_URL,
+                urlencode_path_segment(file_id)
+            ))
+            .bearer_auth(access_token)
+            .query(&[("fields", "id,size")])
+            .send()
+            .map_err(|e| format!("Verification request failed: {}", e))?;
+        if !res.status().is_success() {
+            return Err(http_error("Remote file verification failed", res));
+        }
+        let meta: SizeRes = res
             .json()
-            .map_err(|e| format!("Failed to parse file metadata for verification: {}", e))?;
-
-        if meta.trashed.unwrap_or(false) {
-            return Err(format!("Remote file '{}' is marked as trashed.", file_id));
-        }
-
-        let remote_size = meta
-            .size
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-
-        if remote_size != expected_size {
+            .map_err(|e| format!("Failed to parse verification response: {}", e))?;
+        let actual: u64 = meta.size.as_deref().unwrap_or("0").parse().unwrap_or(0);
+        if actual != expected_size {
             return Err(format!(
-                "Integrity mismatch for file '{}': remote size ({} bytes) does not match local size ({} bytes).",
-                meta.name.unwrap_or_else(|| file_id.to_string()),
-                remote_size,
-                expected_size
+                "Uploaded file size mismatch: expected {} bytes, Google Drive reports {} bytes.",
+                expected_size, actual
             ));
         }
-
         Ok(true)
     }
 
+    /// Extracts a UTC timestamp from snapshot IDs of the form `YYYYMMDD_HHMMSS_...`.
     pub fn parse_timestamp_from_snapshot_id(snapshot_id: &str) -> Option<String> {
-        if snapshot_id.len() >= 15 {
+        if snapshot_id.len() >= 15 && snapshot_id.is_char_boundary(15) {
             if let Ok(ndt) =
                 chrono::NaiveDateTime::parse_from_str(&snapshot_id[..15], "%Y%m%d_%H%M%S")
             {
@@ -1069,6 +1221,70 @@ impl GoogleDriveProvider {
             }
         }
         None
+    }
+
+    /// Downloads a (small) file fully into memory. Used for manifests.
+    pub fn download_file_bytes(access_token: &str, file_id: &str) -> Result<Vec<u8>, String> {
+        execute_with_retry(
+            &RetryConfig::default(),
+            "download_file_bytes",
+            || {
+                let client = http_client(Some(Duration::from_secs(120)))?;
+                let res = client
+                    .get(format!(
+                        "{}/{}?alt=media",
+                        DRIVE_FILES_URL,
+                        urlencode_path_segment(file_id)
+                    ))
+                    .bearer_auth(access_token)
+                    .send()
+                    .map_err(|e| format!("Download file request failed: {}", e))?;
+                if !res.status().is_success() {
+                    return Err(http_error("Failed to download remote file", res));
+                }
+                res.bytes()
+                    .map(|b| b.to_vec())
+                    .map_err(|e| format!("Failed to read downloaded file bytes: {}", e))
+            },
+            |err| Self::is_retryable_cloud_error(err),
+        )
+    }
+
+    /// Streams a remote file to `dest` on disk without buffering it in memory.
+    pub fn download_file_to_path(
+        access_token: &str,
+        file_id: &str,
+        dest: &std::path::Path,
+    ) -> Result<u64, String> {
+        execute_with_retry(
+            &RetryConfig::default(),
+            "download_file_to_path",
+            || {
+                let client = http_client(Some(Duration::from_secs(4 * 60 * 60)))?;
+                let mut res = client
+                    .get(format!(
+                        "{}/{}?alt=media",
+                        DRIVE_FILES_URL,
+                        urlencode_path_segment(file_id)
+                    ))
+                    .bearer_auth(access_token)
+                    .send()
+                    .map_err(|e| format!("Download file request failed: {}", e))?;
+                if !res.status().is_success() {
+                    return Err(http_error("Failed to download remote file", res));
+                }
+                let file = std::fs::File::create(dest)
+                    .map_err(|e| format!("Failed to create {:?}: {}", dest, e))?;
+                let mut writer = std::io::BufWriter::new(file);
+                let n = res
+                    .copy_to(&mut writer)
+                    .map_err(|e| format!("Download interrupted: {}", e))?;
+                std::io::Write::flush(&mut writer)
+                    .map_err(|e| format!("Failed to write {:?}: {}", dest, e))?;
+                Ok(n)
+            },
+            |err| Self::is_retryable_cloud_error(err),
+        )
     }
 
     /// Deletes a Drive file this app created. A file that is already gone counts as success.
@@ -1089,45 +1305,24 @@ impl GoogleDriveProvider {
             Err(http_error("Failed to delete remote file", res))
         }
     }
+}
 
-    /// Downloads the raw bytes of a file from Google Drive.
-    pub fn download_file_bytes(access_token: &str, file_id: &str) -> Result<Vec<u8>, String> {
-        let retry_config = RetryConfig::default();
-        execute_with_retry(
-            &retry_config,
-            "download_file_bytes",
-            || Self::download_file_bytes_inner(access_token, file_id),
-            |err| Self::is_retryable_cloud_error(err),
-        )
-    }
+enum ResumableStatus {
+    Done(String),
+    Incomplete(u64),
+    Interrupted(String),
+}
 
-    fn download_file_bytes_inner(access_token: &str, file_id: &str) -> Result<Vec<u8>, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-        let url = format!(
-            "https://www.googleapis.com/drive/v3/files/{}?alt=media",
-            file_id
-        );
-
-        let res = client
-            .get(&url)
-            .bearer_auth(access_token)
-            .send()
-            .map_err(|e| format!("Download file request failed: {}", e))?;
-
-        if !res.status().is_success() {
-            return Err(http_error("Failed to download remote file", res));
-        }
-
-        let bytes = res
-            .bytes()
-            .map_err(|e| format!("Failed to read downloaded file bytes: {}", e))?;
-
-        Ok(bytes.to_vec())
-    }
+/// Parses the end offset from a resumable-upload `Range: bytes=0-N` header.
+pub fn parse_range_end(header: &str) -> Option<u64> {
+    header
+        .trim()
+        .strip_prefix("bytes=")?
+        .split('-')
+        .nth(1)?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn urlencode_path_segment(segment: &str) -> String {
@@ -1232,7 +1427,7 @@ impl CloudProvider for GoogleDriveProvider {
             ));
         }
 
-        let access_token = Self::get_valid_access_token(conn)?;
+        let mut access_token = Self::get_valid_access_token(conn)?;
 
         // 3. Vault + snapshot folders, and what is already there (resume after partial syncs)
         let vault_id = Self::find_or_create_folder(&access_token, VAULT_FOLDER_NAME, None)?;
@@ -1295,18 +1490,13 @@ impl CloudProvider for GoogleDriveProvider {
                 continue;
             }
 
-            let bytes = match std::fs::read(&local_path) {
-                Ok(b) => b,
-                Err(e) => {
-                    failures.push(format!("{}: {}", file.relative_path, e));
-                    continue;
-                }
-            };
-            match Self::upload_file_multipart(
+            // Refreshes the token when it is close to expiry, so long syncs keep working.
+            access_token = Self::get_valid_access_token(conn)?;
+            match Self::upload_file(
                 &access_token,
                 &snapshot_folder_id,
                 &cloud_name,
-                &bytes,
+                UploadSource::File(&local_path),
                 "application/octet-stream",
             ) {
                 Ok(remote_id) => {
@@ -1317,7 +1507,8 @@ impl CloudProvider for GoogleDriveProvider {
                         &remote_id,
                     )?;
                     files_uploaded += 1;
-                    total_bytes_uploaded += bytes.len() as u64;
+                    total_bytes_uploaded +=
+                        std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
                 }
                 Err(e) => failures.push(format!("{}: {}", file.relative_path, e)),
             }
@@ -1341,6 +1532,7 @@ impl CloudProvider for GoogleDriveProvider {
         }
 
         // 4. Upload the manifest last, so a cloud snapshot is only restorable once complete.
+        access_token = Self::get_valid_access_token(conn)?;
         let (manifest_name, manifest_bytes, mime) = if is_encrypted {
             let bytes = std::fs::read(&enc_manifest_path).map_err(|e| {
                 format!(
@@ -1369,11 +1561,11 @@ impl CloudProvider for GoogleDriveProvider {
             ("manifest.json", bytes, "application/json")
         };
 
-        let new_manifest_id = Self::upload_file_multipart(
+        let new_manifest_id = Self::upload_file(
             &access_token,
             &snapshot_folder_id,
             manifest_name,
-            &manifest_bytes,
+            UploadSource::Bytes(&manifest_bytes),
             mime,
         )?;
         // Remove older manifest copies from previous syncs so restores see exactly one.
