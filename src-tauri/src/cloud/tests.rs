@@ -803,3 +803,18 @@ fn test_drive_query_escaping() {
     assert_eq!(escape_drive_q("back\\slash"), "back\\\\slash");
     assert_eq!(escape_drive_q("a\\'b"), "a\\\\\\'b");
 }
+
+use super::gdrive::plaintext_cloud_name;
+
+#[test]
+fn test_plaintext_cloud_names_are_unique_opaque_and_accepted_at_restore() {
+    let a = plaintext_cloud_name("README.md");
+    let b = plaintext_cloud_name("docs/README.md");
+    assert_ne!(a, b);
+    assert_eq!(a, plaintext_cloud_name("README.md"));
+    assert!(!a.contains("README"));
+    assert!(crate::restore::is_valid_opaque_stored_filename(&a));
+    assert!(!crate::restore::is_valid_opaque_stored_filename(
+        "README.md.bin"
+    ));
+}

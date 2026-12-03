@@ -221,7 +221,8 @@ pub fn validate_and_resolve_destination(
     Ok(target)
 }
 
-/// Validates that an opaque stored filename matches the expected UUIDv4 format (`<UUIDv4>.enc`).
+/// Validates an opaque stored filename: `<UUIDv4>.enc` (encrypted payloads) or
+/// `<sha256 hex>.bin` (cloud copies of unencrypted payloads).
 /// Rejects path traversal (`..`), path separators (`/`, `\`), Windows paths, and non-UUIDv4 names.
 pub fn is_valid_opaque_stored_filename(name: &str) -> bool {
     if name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -231,6 +232,10 @@ pub fn is_valid_opaque_stored_filename(name: &str) -> bool {
         if let Ok(u) = uuid::Uuid::parse_str(stem) {
             return u.get_version() == Some(uuid::Version::Random);
         }
+    }
+    // Cloud names of files in unencrypted snapshots: SHA-256(relative path) + ".bin".
+    if let Some(stem) = name.strip_suffix(".bin") {
+        return stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     }
     false
 }
