@@ -827,74 +827,18 @@ pub fn restore_cloud_snapshot(
     let start_time = Instant::now();
     let access_token = GoogleDriveProvider::get_valid_access_token(conn)?;
 
-    // 1. Locate "Secure Backup Vault" root folder
-    let search_query =
-        "name = 'Secure Backup Vault' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-    let search_res = client
-        .get("https://www.googleapis.com/drive/v3/files")
-        .bearer_auth(&access_token)
-        .query(&[("q", search_query), ("fields", "files(id, name)")])
-        .send()
-        .map_err(|e| format!("Google Drive vault search failed: {}", e))?;
-
-    #[derive(Deserialize)]
-    struct FileEntry {
-        id: String,
-    }
-    #[derive(Deserialize)]
-    struct FileList {
-        files: Vec<FileEntry>,
-    }
-
-    let vault_id = if search_res.status().is_success() {
-        let list: FileList = search_res
-            .json()
-            .map_err(|e| format!("Failed to parse vault search response: {}", e))?;
-        list.files.first().map(|f| f.id.clone())
-    } else {
-        None
-    }
-    .ok_or_else(|| {
+    // 1. Locate the vault and the snapshot folder
+    let vault_id = GoogleDriveProvider::find_vault_id(&access_token)?.ok_or_else(|| {
         "Google Drive 'Secure Backup Vault' not found. Please sync a backup first.".to_string()
     })?;
-
-    // 2. Locate snapshot subfolder in vault
-    let snapshot_folder_query = format!(
-        "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and '{}' in parents and trashed = false",
-        snapshot_id.replace('\'', "\\'"),
-        vault_id
-    );
-
-    let snap_search_res = client
-        .get("https://www.googleapis.com/drive/v3/files")
-        .bearer_auth(&access_token)
-        .query(&[
-            ("q", snapshot_folder_query.as_str()),
-            ("fields", "files(id, name)"),
-        ])
-        .send()
-        .map_err(|e| format!("Snapshot search in Google Drive failed: {}", e))?;
-
-    let snapshot_folder_id = if snap_search_res.status().is_success() {
-        let list: FileList = snap_search_res
-            .json()
-            .map_err(|e| format!("Failed to parse snapshot search response: {}", e))?;
-        list.files.first().map(|f| f.id.clone())
-    } else {
-        None
-    }
-    .ok_or_else(|| {
-        format!(
-            "Snapshot folder '{}' not found in Google Drive vault.",
-            snapshot_id
-        )
-    })?;
+    let snapshot_folder_id =
+        GoogleDriveProvider::find_snapshot_folder_id(&access_token, &vault_id, snapshot_id)?
+            .ok_or_else(|| {
+                format!(
+                    "Snapshot folder '{}' not found in Google Drive vault.",
+                    snapshot_id
+                )
+            })?;
 
     // 3. List files inside snapshot folder
     let children = GoogleDriveProvider::list_children(&access_token, &snapshot_folder_id, None)?;

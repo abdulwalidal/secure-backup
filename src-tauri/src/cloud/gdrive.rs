@@ -1,4 +1,4 @@
-use super::retry::{execute_with_retry, is_transient_status, RetryConfig};
+use super::retry::{execute_with_retry, RetryConfig};
 use super::{CloudConnectionStatus, CloudProvider, CloudProviderType};
 use crate::db::{delete_setting, get_setting, set_setting};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -208,6 +208,64 @@ pub fn parse_oauth_callback(request_path: &str) -> Option<OAuthCallbackParams> {
     } else {
         Some(params)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Google Drive REST helpers
+// ---------------------------------------------------------------------------
+
+const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+pub const VAULT_FOLDER_NAME: &str = "Secure Backup Vault";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+
+#[derive(Deserialize)]
+struct DriveFileEntry {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFileListPage {
+    #[serde(default)]
+    files: Vec<DriveFileEntry>,
+    next_page_token: Option<String>,
+}
+
+/// Escapes a value for use inside single quotes in a Drive `q` query.
+pub fn escape_drive_q(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Repeatedly calls `fetch_page(page_token)` and concatenates results until no next token.
+pub fn collect_paginated<T, F>(mut fetch_page: F) -> Result<Vec<T>, String>
+where
+    F: FnMut(Option<&str>) -> Result<(Vec<T>, Option<String>), String>,
+{
+    let mut all = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..100_000 {
+        let (items, next) = fetch_page(token.as_deref())?;
+        all.extend(items);
+        match next {
+            Some(t) if !t.is_empty() => token = Some(t),
+            _ => return Ok(all),
+        }
+    }
+    Err("Google Drive listing did not finish (too many pages).".to_string())
+}
+
+fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        // Resumable uploads answer 308 without a Location header; never treat it as a redirect.
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {}", e))
 }
 
 /// Formats a failed HTTP response as "context (STATUS): body" so retry logic can read the code.
@@ -645,67 +703,111 @@ impl GoogleDriveProvider {
         Err("Google Drive is not connected. Please connect in Settings first.".to_string())
     }
 
+    /// Lists every file matching a Drive `q` query, following `nextPageToken` until the end.
+    pub fn drive_list(access_token: &str, query: &str) -> Result<Vec<(String, String)>, String> {
+        let client = http_client(Some(Duration::from_secs(30)))?;
+        collect_paginated(|page_token| {
+            execute_with_retry(
+                &RetryConfig::default(),
+                "drive_list",
+                || {
+                    let mut params: Vec<(&str, &str)> = vec![
+                        ("q", query),
+                        ("fields", "nextPageToken, files(id, name)"),
+                        ("pageSize", "1000"),
+                        ("spaces", "drive"),
+                    ];
+                    if let Some(token) = page_token {
+                        params.push(("pageToken", token));
+                    }
+                    let res = client
+                        .get(DRIVE_FILES_URL)
+                        .bearer_auth(access_token)
+                        .query(&params)
+                        .send()
+                        .map_err(|e| format!("Google Drive list request failed: {}", e))?;
+                    if !res.status().is_success() {
+                        return Err(http_error("Failed to list Google Drive files", res));
+                    }
+                    let page: DriveFileListPage = res
+                        .json()
+                        .map_err(|e| format!("Failed to parse Google Drive file list: {}", e))?;
+                    Ok((
+                        page.files.into_iter().map(|f| (f.id, f.name)).collect(),
+                        page.next_page_token,
+                    ))
+                },
+                |err| Self::is_retryable_cloud_error(err),
+            )
+        })
+    }
+
+    /// Lists all (non-trashed) children of a folder, optionally narrowed by an extra `q` clause.
+    pub fn list_children(
+        access_token: &str,
+        parent_id: &str,
+        extra_query: Option<&str>,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut query = format!(
+            "'{}' in parents and trashed = false",
+            escape_drive_q(parent_id)
+        );
+        if let Some(extra) = extra_query {
+            query.push_str(" and ");
+            query.push_str(extra);
+        }
+        Self::drive_list(access_token, &query)
+    }
+
+    /// Finds the "Secure Backup Vault" folder, if it exists.
+    pub fn find_vault_id(access_token: &str) -> Result<Option<String>, String> {
+        let query = format!(
+            "name = '{}' and mimeType = '{}' and trashed = false",
+            escape_drive_q(VAULT_FOLDER_NAME),
+            FOLDER_MIME
+        );
+        Ok(Self::drive_list(access_token, &query)?
+            .into_iter()
+            .next()
+            .map(|(id, _)| id))
+    }
+
+    /// Finds a snapshot's folder inside the vault, if it exists.
+    pub fn find_snapshot_folder_id(
+        access_token: &str,
+        vault_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Option<String>, String> {
+        let extra = format!(
+            "name = '{}' and mimeType = '{}'",
+            escape_drive_q(snapshot_id),
+            FOLDER_MIME
+        );
+        Ok(Self::list_children(access_token, vault_id, Some(&extra))?
+            .into_iter()
+            .next()
+            .map(|(id, _)| id))
+    }
+
     /// Finds an existing folder by name inside a parent folder, or creates it.
+    /// Lookup errors (expired token, permissions) are returned rather than creating duplicates.
     pub fn find_or_create_folder(
         access_token: &str,
         folder_name: &str,
         parent_id: Option<&str>,
     ) -> Result<String, String> {
-        let retry_config = RetryConfig::default();
-        execute_with_retry(
-            &retry_config,
-            "find_or_create_folder",
-            || Self::find_or_create_folder_inner(access_token, folder_name, parent_id),
-            |err| Self::is_retryable_cloud_error(err),
-        )
-    }
-
-    fn find_or_create_folder_inner(
-        access_token: &str,
-        folder_name: &str,
-        parent_id: Option<&str>,
-    ) -> Result<String, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-        // 1. Search for existing folder
         let mut query = format!(
-            "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-            folder_name.replace('\'', "\\'")
+            "name = '{}' and mimeType = '{}' and trashed = false",
+            escape_drive_q(folder_name),
+            FOLDER_MIME
         );
         if let Some(pid) = parent_id {
-            query.push_str(&format!(" and '{}' in parents", pid));
+            query.push_str(&format!(" and '{}' in parents", escape_drive_q(pid)));
+        }
+        if let Some((id, _)) = Self::drive_list(access_token, &query)?.into_iter().next() {
+            return Ok(id);
         }
 
-        let search_res = client
-            .get("https://www.googleapis.com/drive/v3/files")
-            .bearer_auth(access_token)
-            .query(&[("q", &query), ("fields", &"files(id, name)".to_string())])
-            .send()
-            .map_err(|e| format!("Search request to Drive API failed: {}", e))?;
-
-        if search_res.status().is_success() {
-            #[derive(Deserialize)]
-            struct FileList {
-                files: Vec<DriveFileEntry>,
-            }
-            #[derive(Deserialize)]
-            struct DriveFileEntry {
-                id: String,
-            }
-
-            if let Ok(list) = search_res.json::<FileList>() {
-                if let Some(first) = list.files.first() {
-                    return Ok(first.id.clone());
-                }
-            }
-        } else if is_transient_status(search_res.status().as_u16()) {
-            return Err(http_error("Transient error searching folder", search_res));
-        }
-
-        // 2. Folder does not exist, create it
         #[derive(Serialize)]
         struct CreateFolderReq<'a> {
             name: &'a str,
@@ -714,36 +816,32 @@ impl GoogleDriveProvider {
             #[serde(skip_serializing_if = "Option::is_none")]
             parents: Option<Vec<&'a str>>,
         }
-
-        let body = CreateFolderReq {
-            name: folder_name,
-            mime_type: "application/vnd.google-apps.folder",
-            parents: parent_id.map(|p| vec![p]),
-        };
-
-        let create_res = client
-            .post("https://www.googleapis.com/drive/v3/files")
-            .bearer_auth(access_token)
-            .json(&body)
-            .send()
-            .map_err(|e| format!("Create folder request failed: {}", e))?;
-
-        if !create_res.status().is_success() {
-            return Err(http_error(
-                &format!("Failed to create folder '{}'", folder_name),
-                create_res,
-            ));
-        }
-
         #[derive(Deserialize)]
         struct CreatedItem {
             id: String,
         }
 
-        let created: CreatedItem = create_res
+        let client = http_client(Some(Duration::from_secs(30)))?;
+        let body = CreateFolderReq {
+            name: folder_name,
+            mime_type: FOLDER_MIME,
+            parents: parent_id.map(|p| vec![p]),
+        };
+        let res = client
+            .post(DRIVE_FILES_URL)
+            .bearer_auth(access_token)
+            .json(&body)
+            .send()
+            .map_err(|e| format!("Create folder request failed: {}", e))?;
+        if !res.status().is_success() {
+            return Err(http_error(
+                &format!("Failed to create folder '{}'", folder_name),
+                res,
+            ));
+        }
+        let created: CreatedItem = res
             .json()
             .map_err(|e| format!("Failed to parse created folder response: {}", e))?;
-
         Ok(created.id)
     }
 
@@ -963,64 +1061,6 @@ impl GoogleDriveProvider {
         None
     }
 
-    /// Lists children of a given parent folder, optionally filtering by mimeType or name.
-    pub fn list_children(
-        access_token: &str,
-        parent_id: &str,
-        extra_query: Option<&str>,
-    ) -> Result<Vec<(String, String)>, String> {
-        let retry_config = RetryConfig::default();
-        execute_with_retry(
-            &retry_config,
-            "list_children",
-            || Self::list_children_inner(access_token, parent_id, extra_query),
-            |err| Self::is_retryable_cloud_error(err),
-        )
-    }
-
-    fn list_children_inner(
-        access_token: &str,
-        parent_id: &str,
-        extra_query: Option<&str>,
-    ) -> Result<Vec<(String, String)>, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-        let mut query = format!("'{}' in parents and trashed = false", parent_id);
-        if let Some(extra) = extra_query {
-            query.push_str(&format!(" and {}", extra));
-        }
-
-        let res = client
-            .get("https://www.googleapis.com/drive/v3/files")
-            .bearer_auth(access_token)
-            .query(&[("q", &query), ("fields", &"files(id, name)".to_string())])
-            .send()
-            .map_err(|e| format!("Search files request failed: {}", e))?;
-
-        if !res.status().is_success() {
-            return Err(http_error("Failed to list folder children", res));
-        }
-
-        #[derive(Deserialize)]
-        struct FileListRes {
-            files: Vec<DriveFileEntry>,
-        }
-        #[derive(Deserialize)]
-        struct DriveFileEntry {
-            id: String,
-            name: String,
-        }
-
-        let list: FileListRes = res
-            .json()
-            .map_err(|e| format!("Failed to parse file list JSON: {}", e))?;
-
-        Ok(list.files.into_iter().map(|f| (f.id, f.name)).collect())
-    }
-
     /// Downloads the raw bytes of a file from Google Drive.
     pub fn download_file_bytes(access_token: &str, file_id: &str) -> Result<Vec<u8>, String> {
         let retry_config = RetryConfig::default();
@@ -1109,7 +1149,7 @@ impl CloudProvider for GoogleDriveProvider {
         }
 
         // 2. Find or create root vault folder: "Secure Backup Vault"
-        let vault_id = Self::find_or_create_folder(&access_token, "Secure Backup Vault", None)?;
+        let vault_id = Self::find_or_create_folder(&access_token, VAULT_FOLDER_NAME, None)?;
 
         // 3. Find or create snapshot subfolder
         let snapshot_folder_id =
@@ -1210,49 +1250,7 @@ impl CloudProvider for GoogleDriveProvider {
     ) -> Result<Vec<super::RemoteSnapshotSummary>, String> {
         let access_token = Self::get_valid_access_token(conn)?;
 
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-        let search_query =
-            "name = 'Secure Backup Vault' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
-
-        let retry_config = RetryConfig::default();
-        let search_res = execute_with_retry(
-            &retry_config,
-            "discover_remote_snapshots_vault_search",
-            || {
-                client
-                    .get("https://www.googleapis.com/drive/v3/files")
-                    .bearer_auth(&access_token)
-                    .query(&[("q", search_query), ("fields", "files(id, name)")])
-                    .send()
-                    .map_err(|e| format!("Vault search request failed: {}", e))
-            },
-            |err| Self::is_retryable_cloud_error(err),
-        )?;
-
-        #[derive(Deserialize)]
-        struct FileList {
-            files: Vec<DriveFileEntry>,
-        }
-        #[derive(Deserialize)]
-        struct DriveFileEntry {
-            id: String,
-        }
-
-        let vault_id = if search_res.status().is_success() {
-            if let Ok(list) = search_res.json::<FileList>() {
-                list.files.first().map(|f| f.id.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let vault_id = match vault_id {
+        let vault_id = match Self::find_vault_id(&access_token)? {
             Some(vid) => vid,
             None => return Ok(Vec::new()),
         };
@@ -1398,41 +1396,7 @@ impl CloudProvider for GoogleDriveProvider {
     fn rebuild_catalog_from_cloud(&self, conn: &mut Connection) -> Result<usize, String> {
         let access_token = Self::get_valid_access_token(conn)?;
 
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-        let search_query =
-            "name = 'Secure Backup Vault' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
-
-        let search_res = client
-            .get("https://www.googleapis.com/drive/v3/files")
-            .bearer_auth(&access_token)
-            .query(&[("q", search_query), ("fields", "files(id, name)")])
-            .send()
-            .map_err(|e| format!("Vault search request failed: {}", e))?;
-
-        #[derive(Deserialize)]
-        struct FileList {
-            files: Vec<DriveFileEntry>,
-        }
-        #[derive(Deserialize)]
-        struct DriveFileEntry {
-            id: String,
-        }
-
-        let vault_id = if search_res.status().is_success() {
-            if let Ok(list) = search_res.json::<FileList>() {
-                list.files.first().map(|f| f.id.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let vault_id = match vault_id {
+        let vault_id = match Self::find_vault_id(&access_token)? {
             Some(vid) => vid,
             None => return Ok(0),
         };

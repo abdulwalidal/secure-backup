@@ -773,3 +773,33 @@ fn test_http_status_errors_are_retryable() {
         "Drive file upload failed (401): invalid credentials"
     ));
 }
+
+use super::gdrive::{collect_paginated, escape_drive_q};
+
+#[test]
+fn test_drive_listing_follows_every_page() {
+    // Simulates Drive returning 100 results per page across 3 pages (250 files).
+    let mut calls = 0;
+    let all = collect_paginated(|token| {
+        calls += 1;
+        let (start, next) = match token {
+            None => (0, Some("p2".to_string())),
+            Some("p2") => (100, Some("p3".to_string())),
+            Some("p3") => (200, None),
+            Some(other) => panic!("unexpected token {}", other),
+        };
+        let end = if next.is_some() { start + 100 } else { 250 };
+        Ok(((start..end).collect::<Vec<u32>>(), next))
+    })
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(all.len(), 250);
+    assert_eq!(all[249], 249);
+}
+
+#[test]
+fn test_drive_query_escaping() {
+    assert_eq!(escape_drive_q("O'Brien"), "O\\'Brien");
+    assert_eq!(escape_drive_q("back\\slash"), "back\\\\slash");
+    assert_eq!(escape_drive_q("a\\'b"), "a\\\\\\'b");
+}
