@@ -1,13 +1,14 @@
 use crate::cloud::gdrive::GoogleDriveProvider;
 use crate::encryption::{
-    decrypt_archive_payload_with_key, derive_key, extract_salt_from_archive, SALT_LEN,
+    decrypt_archive_payload_with_key, decrypt_stream_v2, derive_key, detect_format,
+    extract_salt_from_archive, read_full, read_v2_header, PayloadFormat, StreamDigest, SALT_LEN,
 };
 use crate::hashing::hash_bytes;
 use crate::models::{BackupManifest, FileMetadata, PassphraseVerificationResult};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -311,14 +312,116 @@ fn resolve_conflict(
     }
 }
 
-/// Restores a single file payload to the destination path according to conflict policy,
-/// decryption requirements, and SHA-256 integrity verification.
+/// Derives (or reuses) the Argon2id key for `salt`, zeroizing any previously cached key.
+fn cached_master_key(
+    cached_key: &mut Option<CachedKey>,
+    passphrase: &str,
+    salt: &[u8; SALT_LEN],
+) -> Result<[u8; 32], String> {
+    let pw_hash = hash_bytes(passphrase.as_bytes());
+    if let Some(cached) = cached_key.as_ref() {
+        if &cached.salt == salt && cached.pw_hash == pw_hash {
+            return Ok(cached.key);
+        }
+    }
+    cached_key.zeroize();
+    let derived = derive_key(passphrase, salt)?;
+    *cached_key = Some(CachedKey::new(*salt, pw_hash, derived));
+    Ok(derived)
+}
+
+/// Decrypts (or copies) a stored payload from `reader` into `writer`, returning the plaintext
+/// SHA-256 and length. Supports SECBKP02 (streaming), SECBKP01 (legacy) and plaintext.
+fn decode_payload<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    is_encrypted: bool,
+    cached_key: &mut Option<CachedKey>,
+    passphrase: Option<&str>,
+) -> Result<StreamDigest, String> {
+    use sha2::{Digest, Sha256};
+
+    if !is_encrypted {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Failed to read backup payload: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed to write restored file: {}", e))?;
+            total += n as u64;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to write restored file: {}", e))?;
+        return Ok(StreamDigest {
+            sha256_hex: format!("{:x}", hasher.finalize()),
+            plaintext_len: total,
+        });
+    }
+
+    let pw = passphrase
+        .ok_or_else(|| "Passphrase is required to decrypt snapshot files.".to_string())?;
+
+    let mut magic = [0u8; 8];
+    let n = read_full(&mut reader, &mut magic)
+        .map_err(|e| format!("Failed to read backup payload: {}", e))?;
+    let mut reader = std::io::Cursor::new(magic[..n].to_vec()).chain(reader);
+
+    match detect_format(&magic[..n]) {
+        PayloadFormat::V2 => {
+            let header = read_v2_header(&mut reader)?;
+            let key = cached_master_key(cached_key, pw, &header.argon_salt)?;
+            decrypt_stream_v2(&mut reader, writer, &header, &key).inspect_err(|_| {
+                cached_key.zeroize();
+            })
+        }
+        PayloadFormat::V1 => {
+            let mut buffer = Vec::new();
+            reader
+                .read_to_end(&mut buffer)
+                .map_err(|e| format!("Failed to read backup payload: {}", e))?;
+            let salt = extract_salt_from_archive(&buffer)?;
+            let key = cached_master_key(cached_key, pw, &salt)?;
+            let mut plaintext = match decrypt_archive_payload_with_key(&buffer, &key) {
+                Ok(p) => p,
+                Err(e) => {
+                    cached_key.zeroize();
+                    return Err(e);
+                }
+            };
+            let digest = StreamDigest {
+                sha256_hex: hash_bytes(&plaintext),
+                plaintext_len: plaintext.len() as u64,
+            };
+            let res = writer
+                .write_all(&plaintext)
+                .and_then(|_| writer.flush())
+                .map_err(|e| format!("Failed to write restored file: {}", e));
+            plaintext.zeroize();
+            res.map(|_| digest)
+        }
+        PayloadFormat::Unknown => {
+            Err("Invalid file format: missing Secure Backup magic header.".to_string())
+        }
+    }
+}
+
+/// Restores one file from a payload stream according to the conflict policy, decrypting
+/// and verifying its SHA-256 integrity hash.
 ///
-/// CRITICAL: In overwrite mode, destination files are NEVER touched or modified until:
-/// 1. Payload decryption succeeds (and AES-GCM 16-byte authentication tag validates)
-/// 2. SHA-256 verification succeeds against expected metadata hash.
-fn restore_single_payload(
-    file_bytes: &[u8],
+/// CRITICAL: existing destination files are never touched until decryption (AES-GCM tags)
+/// and the SHA-256 check have both succeeded: plaintext goes to a temporary file in the same
+/// folder, which is renamed over the destination only after verification.
+pub fn restore_single_from_reader<R: Read>(
+    reader: R,
     file_meta: &FileMetadata,
     is_encrypted: bool,
     dest_path: &Path,
@@ -326,7 +429,7 @@ fn restore_single_payload(
     cached_key: &mut Option<CachedKey>,
     passphrase: Option<&str>,
 ) -> Result<FileRestoreOutcome, String> {
-    // 1. Check existing file according to conflict policy
+    // 1. Conflict policy
     let (target, renamed) = match resolve_conflict(dest_path, conflict_policy)? {
         Some(t) => t,
         None => {
@@ -335,89 +438,87 @@ fn restore_single_payload(
             })
         }
     };
-    let dest_path: &Path = &target;
 
     // Every manifest written by Secure Backup carries a hash; one without is not trusted.
-    if file_meta.sha256_hash.trim().is_empty() {
+    let expected_hash = file_meta.sha256_hash.trim();
+    if expected_hash.is_empty() {
         return Err(format!(
             "Manifest entry for '{}' has no SHA-256 integrity hash; refusing to restore unverifiable data.",
             file_meta.relative_path
         ));
     }
 
-    // 2. Decrypt or use raw bytes
-    let mut plaintext = if is_encrypted {
-        let pw = passphrase
-            .ok_or_else(|| "Passphrase is required to decrypt snapshot files.".to_string())?;
+    // 2. Decode into a temporary sibling file
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Invalid destination {:?}", target))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create parent directory {:?}: {}", parent, e))?;
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let temp_dest = parent.join(format!(
+        ".{}.sbtmp-{:08x}",
+        file_name,
+        rand::random::<u32>()
+    ));
 
-        let file_salt = extract_salt_from_archive(file_bytes)?;
-        let pw_hash = hash_bytes(pw.as_bytes());
-
-        // Reuse cached derived key if salt and passphrase match
-        let key = match cached_key {
-            Some(ref cached) if cached.salt == file_salt && cached.pw_hash == pw_hash => cached.key,
-            _ => {
-                cached_key.zeroize();
-                let derived = derive_key(pw, &file_salt)?;
-                *cached_key = Some(CachedKey::new(file_salt, pw_hash, derived));
-                derived
-            }
-        };
-
-        match decrypt_archive_payload_with_key(file_bytes, &key) {
-            Ok(p) => p,
-            Err(e) => {
-                cached_key.zeroize();
-                return Err(e);
-            }
-        }
-    } else {
-        file_bytes.to_vec()
-    };
-
-    // 3. Verify SHA-256 checksum on decrypted plaintext
-    if !file_meta.sha256_hash.trim().is_empty() {
-        let computed_hash = hash_bytes(&plaintext);
-        if !computed_hash.eq_ignore_ascii_case(file_meta.sha256_hash.trim()) {
-            return Err(format!(
-                "SHA-256 integrity mismatch for '{}': expected {}, computed {}",
-                file_meta.relative_path, file_meta.sha256_hash, computed_hash
-            ));
-        }
-    }
-
-    // 4. Verification succeeded - now safely write plaintext to destination
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent directory {:?}: {}", parent, e))?;
-    }
-
-    let bytes_len = plaintext.len() as u64;
-
-    // Use atomic temporary write in same parent directory then rename
-    let temp_dest = dest_path.with_extension(format!("sbtmp_{}", rand::random::<u32>()));
-    let write_res = (|| -> Result<(), String> {
-        let mut temp_file = File::create(&temp_dest)
+    let decode_res = (|| -> Result<StreamDigest, String> {
+        let file = File::create(&temp_dest)
             .map_err(|e| format!("Failed to create temporary file {:?}: {}", temp_dest, e))?;
-        temp_file.write_all(&plaintext).map_err(|e| {
-            let _ = fs::remove_file(&temp_dest);
-            format!("Failed to write plaintext {:?}: {}", temp_dest, e)
-        })?;
-        Ok(())
+        let mut writer = BufWriter::new(file);
+        decode_payload(reader, &mut writer, is_encrypted, cached_key, passphrase)
     })();
 
-    plaintext.zeroize();
-    write_res?;
+    let digest = match decode_res {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = fs::remove_file(&temp_dest);
+            return Err(e);
+        }
+    };
 
-    fs::rename(&temp_dest, dest_path).map_err(|e| {
+    // 3. Verify SHA-256 of the decoded plaintext
+    if !digest.sha256_hex.eq_ignore_ascii_case(expected_hash) {
         let _ = fs::remove_file(&temp_dest);
-        format!("Failed to finalize restored file {:?}: {}", dest_path, e)
+        return Err(format!(
+            "SHA-256 integrity mismatch for '{}': expected {}, computed {}",
+            file_meta.relative_path, file_meta.sha256_hash, digest.sha256_hex
+        ));
+    }
+
+    // 4. Verified: move into place
+    fs::rename(&temp_dest, &target).map_err(|e| {
+        let _ = fs::remove_file(&temp_dest);
+        format!("Failed to finalize restored file {:?}: {}", target, e)
     })?;
 
     Ok(FileRestoreOutcome::Restored {
-        bytes: bytes_len,
-        renamed_to: renamed.then(|| target.clone()),
+        bytes: digest.plaintext_len,
+        renamed_to: if renamed { Some(target) } else { None },
     })
+}
+
+/// In-memory convenience wrapper around [`restore_single_from_reader`].
+pub fn restore_single_payload(
+    file_bytes: &[u8],
+    file_meta: &FileMetadata,
+    is_encrypted: bool,
+    dest_path: &Path,
+    conflict_policy: ConflictPolicy,
+    cached_key: &mut Option<CachedKey>,
+    passphrase: Option<&str>,
+) -> Result<FileRestoreOutcome, String> {
+    restore_single_from_reader(
+        file_bytes,
+        file_meta,
+        is_encrypted,
+        dest_path,
+        conflict_policy,
+        cached_key,
+        passphrase,
+    )
 }
 
 /// Returns true for snapshot IDs in the format Secure Backup uses for encrypted snapshots
@@ -642,8 +743,8 @@ pub fn restore_local_snapshot(
             }
         };
 
-        let file_bytes = match fs::read(&src_path) {
-            Ok(b) => b,
+        let reader = match File::open(&src_path) {
+            Ok(f) => BufReader::new(f),
             Err(e) => {
                 files_failed += 1;
                 items.push(RestoreFileItem {
@@ -657,8 +758,8 @@ pub fn restore_local_snapshot(
             }
         };
 
-        match restore_single_payload(
-            &file_bytes,
+        match restore_single_from_reader(
+            reader,
             file_meta,
             manifest.is_encrypted,
             &dest_path,
@@ -1142,31 +1243,45 @@ pub fn verify_local_snapshot_passphrase(
         }
 
         if let Some(path) = file_path {
-            if let Ok(file_bytes) = fs::read(&path) {
-                if file_bytes.starts_with(crate::encryption::MAGIC_HEADER) {
-                    let decrypted = crate::encryption::decrypt_archive_payload(
-                        &file_bytes,
-                        passphrase,
-                    )
-                    .map_err(|_| {
-                        "Archive file decryption failed: invalid passphrase or corrupted payload."
-                            .to_string()
-                    })?;
-
-                    if !file_meta.sha256_hash.trim().is_empty() {
-                        let computed_hash = hash_bytes(&decrypted);
-                        if !computed_hash.eq_ignore_ascii_case(file_meta.sha256_hash.trim()) {
-                            return Err(format!(
-                                "SHA-256 integrity mismatch on '{}': expected {}, computed {}",
-                                file_meta.relative_path, file_meta.sha256_hash, computed_hash
-                            ));
-                        }
-                        sha256_matched = true;
-                    }
-                    verified_file = Some(file_meta.relative_path.clone());
-                    break;
-                }
+            let Ok(mut file) = File::open(&path) else {
+                continue;
+            };
+            let mut magic = [0u8; 8];
+            let n = read_full(&mut file, &mut magic).unwrap_or(0);
+            if detect_format(&magic[..n]) == PayloadFormat::Unknown {
+                continue;
             }
+            let reader = BufReader::new(std::io::Cursor::new(magic[..n].to_vec()).chain(file));
+            let mut cached_key = None;
+            // Decrypt to nowhere: this only proves the passphrase and payload integrity.
+            let digest = decode_payload(
+                reader,
+                &mut std::io::sink(),
+                true,
+                &mut cached_key,
+                Some(passphrase),
+            )
+            .map_err(|_| {
+                "Archive file decryption failed: invalid passphrase or corrupted payload."
+                    .to_string()
+            });
+            cached_key.zeroize();
+            let digest = digest?;
+
+            if !file_meta.sha256_hash.trim().is_empty() {
+                if !digest
+                    .sha256_hex
+                    .eq_ignore_ascii_case(file_meta.sha256_hash.trim())
+                {
+                    return Err(format!(
+                        "SHA-256 integrity mismatch on '{}': expected {}, computed {}",
+                        file_meta.relative_path, file_meta.sha256_hash, digest.sha256_hex
+                    ));
+                }
+                sha256_matched = true;
+            }
+            verified_file = Some(file_meta.relative_path.clone());
+            break;
         }
     }
 

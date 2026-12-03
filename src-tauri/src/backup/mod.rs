@@ -1,4 +1,4 @@
-use crate::encryption::{derive_key, encrypt_file, generate_salt};
+use crate::encryption::{derive_key, encrypt_file_v2, generate_salt};
 use crate::hashing::hash_file;
 use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions, SkippedEntry};
 use chrono::Utc;
@@ -412,7 +412,8 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
                     let stored_name = format!("{}.enc", uuid::Uuid::new_v4());
                     file_meta.stored_filename = Some(stored_name.clone());
                     let dest_path = snapshot_data_dir.join(&stored_name);
-                    encrypt_file(&file_meta.absolute_path, &dest_path, &key, &salt)?;
+                    encrypt_file_v2(&file_meta.absolute_path, &dest_path, &key, &salt)
+                        .map_err(io::Error::other)?;
                     crate::security::protect_file(&dest_path)?;
                 }
                 Ok(())
