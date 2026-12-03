@@ -756,3 +756,20 @@ fn test_scopes_are_non_sensitive_only() {
         ]
     );
 }
+
+// ---- Drive helper regression tests ----
+
+use super::gdrive::GoogleDriveProvider as Gdp;
+
+#[test]
+fn test_http_status_errors_are_retryable() {
+    assert!(Gdp::is_retryable_cloud_error(
+        "Failed to list Google Drive files (429): rate limited"
+    ));
+    assert!(Gdp::is_retryable_cloud_error(
+        "Drive file upload failed (403): {\"reason\": \"userRateLimitExceeded\"}"
+    ));
+    assert!(!Gdp::is_retryable_cloud_error(
+        "Drive file upload failed (401): invalid credentials"
+    ));
+}

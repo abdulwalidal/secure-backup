@@ -210,6 +210,13 @@ pub fn parse_oauth_callback(request_path: &str) -> Option<OAuthCallbackParams> {
     }
 }
 
+/// Formats a failed HTTP response as "context (STATUS): body" so retry logic can read the code.
+fn http_error(context: &str, res: reqwest::blocking::Response) -> String {
+    let code = res.status().as_u16();
+    let body: String = res.text().unwrap_or_default().chars().take(800).collect();
+    format!("{} ({}): {}", context, code, body)
+}
+
 impl GoogleDriveProvider {
     /// Resolves the OAuth client to use: user override in Settings, else the compiled-in client.
     pub fn resolve_credentials(conn: &Connection) -> Result<OAuthClientCredentials, String> {
@@ -695,12 +702,7 @@ impl GoogleDriveProvider {
                 }
             }
         } else if is_transient_status(search_res.status().as_u16()) {
-            let status = search_res.status();
-            let err_body = search_res.text().unwrap_or_default();
-            return Err(format!(
-                "Transient error searching folder ({}): {}",
-                status, err_body
-            ));
+            return Err(http_error("Transient error searching folder", search_res));
         }
 
         // 2. Folder does not exist, create it
@@ -727,11 +729,9 @@ impl GoogleDriveProvider {
             .map_err(|e| format!("Create folder request failed: {}", e))?;
 
         if !create_res.status().is_success() {
-            let status = create_res.status();
-            let err_body = create_res.text().unwrap_or_default();
-            return Err(format!(
-                "Failed to create folder '{}': {} - {}",
-                folder_name, status, err_body
+            return Err(http_error(
+                &format!("Failed to create folder '{}'", folder_name),
+                create_res,
             ));
         }
 
@@ -747,20 +747,23 @@ impl GoogleDriveProvider {
         Ok(created.id)
     }
 
-    /// Checks whether an error message or condition represents a transient, retryable Google Drive error.
+    /// Checks whether an error message represents a transient, retryable Google Drive error.
     pub fn is_retryable_cloud_error(err_str: &str) -> bool {
         let lower = err_str.to_lowercase();
         if lower.contains("timed out")
             || lower.contains("connection refused")
             || lower.contains("connection reset")
+            || lower.contains("connection closed")
             || lower.contains("broken pipe")
             || lower.contains("network unreachable")
             || lower.contains("dns error")
+            || lower.contains("ratelimitexceeded")
+            || lower.contains("userratelimitexceeded")
         {
             return true;
         }
 
-        // Check common status code signatures like "(429)", "(500)", "(503)"
+        // Status codes are formatted as "(429)" by `http_error`.
         for code in [408, 429, 500, 502, 503, 504] {
             if lower.contains(&format!("({})", code))
                 || lower.contains(&format!("status {}", code))
@@ -853,12 +856,7 @@ impl GoogleDriveProvider {
             .map_err(|e| format!("Upload request to Drive failed: {}", e))?;
 
         if !res.status().is_success() {
-            let status = res.status();
-            let err_body = res.text().unwrap_or_default();
-            return Err(format!(
-                "Drive file upload failed ({}): {}",
-                status, err_body
-            ));
+            return Err(http_error("Drive file upload failed", res));
         }
 
         #[derive(Deserialize)]
@@ -913,12 +911,7 @@ impl GoogleDriveProvider {
             .map_err(|e| format!("File verification request failed: {}", e))?;
 
         if !res.status().is_success() {
-            let status = res.status();
-            let err_body = res.text().unwrap_or_default();
-            return Err(format!(
-                "Failed to fetch metadata for verification ({}): {}",
-                status, err_body
-            ));
+            return Err(http_error("Failed to fetch metadata for verification", res));
         }
 
         #[derive(Deserialize)]
@@ -1008,12 +1001,7 @@ impl GoogleDriveProvider {
             .map_err(|e| format!("Search files request failed: {}", e))?;
 
         if !res.status().is_success() {
-            let status = res.status();
-            let body = res.text().unwrap_or_default();
-            return Err(format!(
-                "Failed to list folder children ({}): {}",
-                status, body
-            ));
+            return Err(http_error("Failed to list folder children", res));
         }
 
         #[derive(Deserialize)]
@@ -1062,12 +1050,7 @@ impl GoogleDriveProvider {
             .map_err(|e| format!("Download file request failed: {}", e))?;
 
         if !res.status().is_success() {
-            let status = res.status();
-            let body = res.text().unwrap_or_default();
-            return Err(format!(
-                "Failed to download remote file ({}): {}",
-                status, body
-            ));
+            return Err(http_error("Failed to download remote file", res));
         }
 
         let bytes = res
