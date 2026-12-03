@@ -1,73 +1,119 @@
 name: Release
 
+# Builds installers for every supported platform and attaches them to a DRAFT
+# GitHub Release. Review the draft, then click "Publish release".
+#
+# Trigger: push a version tag, e.g.  git tag v0.2.0 && git push origin v0.2.0
+#          (or run it manually from the Actions tab).
+#
+# The app version comes from src-tauri/tauri.conf.json ("version"); keep the tag in sync.
+# Google Drive sign-in needs the repository secrets SB_GDRIVE_CLIENT_ID and
+# SB_GDRIVE_CLIENT_SECRET (see docs/GOOGLE_OAUTH_SETUP.md).
+
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  release-linux:
-    name: "Build Linux Packages (.deb & .AppImage)"
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64 (.deb, .AppImage, .rpm)
+            runner: ubuntu-22.04
+            args: ""
+          - name: Linux ARM64 (.deb, .AppImage, .rpm)
+            runner: ubuntu-22.04-arm
+            args: ""
+          - name: Windows x64 (.msi, .exe)
+            runner: windows-latest
+            args: ""
+          - name: macOS Universal (.dmg)
+            runner: macos-latest
+            args: --target universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: npm
 
-      - name: Install Rust toolchain
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
 
-      - name: Rust Cache
+      - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: "./src-tauri -> target"
+          key: ${{ matrix.runner }}
 
-      - name: Install Linux system dependencies
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
+          sudo apt-get install -y build-essential curl wget file patchelf \
+            libssl-dev libxdo-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev rpm
+
+      - name: Check Google OAuth secrets
+        shell: bash
+        env:
+          SB_GDRIVE_CLIENT_ID: ${{ secrets.SB_GDRIVE_CLIENT_ID }}
+        run: |
+          if [ -z "$SB_GDRIVE_CLIENT_ID" ]; then
+            echo "::warning::SB_GDRIVE_CLIENT_ID is not set; users of this build must add their own Google OAuth client."
+          fi
 
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build Tauri Desktop Application (.deb and .AppImage)
+      - name: Build installers and upload to the draft release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SB_GDRIVE_CLIENT_ID: ${{ secrets.SB_GDRIVE_CLIENT_ID }}
+          SB_GDRIVE_CLIENT_SECRET: ${{ secrets.SB_GDRIVE_CLIENT_SECRET }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Secure Backup ${{ github.ref_name }}'
-          releaseBody: |
-            ## Secure Backup ${{ github.ref_name }}
-
-            Official zero-knowledge desktop backup release engineered in Rust and Tauri 2.
-
-            ### Included Linux Packages
-            - **`.deb` Package:** Debian, Ubuntu, Linux Mint, Pop!_OS (Install with `sudo apt install ./secure-backup_*.deb`)
-            - **`.AppImage` Package:** Universal standalone binary for all 64-bit Linux distributions (Run with `chmod +x secure-backup_*.AppImage && ./secure-backup_*.AppImage`)
-
-            ### Cryptographic Primitives
-            - **Symmetric Cipher:** AES-256-GCM authenticated encryption with 16-byte AEAD verification tag
-            - **Key Derivation:** Argon2id with 19 MiB RAM overhead and fresh OS CSPRNG salts
-            - **Cloud Vault Sync:** Direct Google Drive OAuth 2.0 PKCE with automated retry backoff
-          releaseDraft: false
+          tagName: v__VERSION__
+          releaseName: Secure Backup v__VERSION__
+          releaseDraft: true
           prerelease: false
+          args: ${{ matrix.args }}
+          releaseBody: |
+            ## Download
+
+            | Platform | File |
+            |---|---|
+            | **Windows 10/11 (x64)** | `…_x64-setup.exe` (recommended) or `…_x64_en-US.msi` |
+            | **Linux x64**: Ubuntu, Debian, Mint | `…_amd64.deb`, install with `sudo apt install ./secure-backup_*_amd64.deb` |
+            | **Linux x64**: Fedora, openSUSE | `…x86_64.rpm` |
+            | **Linux x64**: any distribution | `…_amd64.AppImage`, run `chmod +x` on it, then double-click |
+            | **Linux ARM64** (Raspberry Pi 4/5, ARM laptops) | `…_arm64.deb`, `…aarch64.rpm`, `…_aarch64.AppImage` |
+            | **macOS 11+** (Intel and Apple Silicon, preview) | `…_universal.dmg` |
+
+            > Windows may show "Windows protected your PC" because the installer isn't code-signed yet. Click **More info → Run anyway**.
+
+            ## What's new
+
+            See the [release notes on the website](https://secure-backup-site.vercel.app/changelog).
+
+            Snapshots made with earlier versions can still be restored.
