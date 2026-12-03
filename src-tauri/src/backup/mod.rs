@@ -1,10 +1,11 @@
-use crate::encryption::{derive_key, encrypt_file_v2, generate_salt};
+use crate::encryption::{derive_key, encrypt_stream_v2, generate_salt, DEFAULT_CHUNK_SIZE};
 use crate::hashing::hash_file;
 use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions, SkippedEntry};
 use chrono::Utc;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
@@ -290,6 +291,26 @@ pub fn sanitize_id_fragment(name: &str) -> String {
     }
 }
 
+/// Copies `src` to `dest`, hashing the bytes actually written.
+fn copy_and_hash(src: &Path, dest: &Path) -> io::Result<(String, u64)> {
+    let mut reader = BufReader::new(File::open(src)?);
+    let mut writer = BufWriter::new(File::create(dest)?);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    writer.flush()?;
+    Ok((format!("{:x}", hasher.finalize()), total))
+}
+
 /// Creates a structured local backup for the given source directory.
 /// If a passphrase is provided, all files are encrypted using AES-256-GCM with Argon2id.
 pub fn create_local_backup<P: AsRef<Path>>(
@@ -324,6 +345,7 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
             ));
         }
     }
+    let is_encrypted = passphrase.is_some();
 
     if let Ok(canonical_source) = source_path.canonicalize() {
         if app_owned_roots()
@@ -342,15 +364,14 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "backup".to_string());
 
-    // 1. Scan and hash all files with scan options applied; unreadable entries are skipped
-    let scan = scan_entries(source_path, scan_options, true)
+    // 1. Scan (hashing happens while writing, below)
+    let scan = scan_entries(source_path, scan_options, false)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut files = scan.files;
     let mut skipped = scan.skipped;
 
-    let is_encrypted = passphrase.is_some();
-
-    // 2. Prepare backup snapshot folder
+    // 2. Prepare a fresh, uniquely named snapshot folder
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let backup_id = if is_encrypted {
         format!(
             "{}_{}",
@@ -362,7 +383,7 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
             "{}_{}_{}",
             Utc::now().format("%Y%m%d_%H%M%S"),
             sanitize_id_fragment(&source_name),
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            short_id
         )
     };
     let backups_base = get_backups_dir();
@@ -370,119 +391,18 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
     crate::security::protect_directory(&backups_base)?;
 
     let snapshot_dir = backups_base.join(&backup_id);
-    let snapshot_data_dir = snapshot_dir.join("data");
     fs::create_dir(&snapshot_dir)?; // fails if it already exists: never merge snapshots
+    let result = write_snapshot(
+        &snapshot_dir,
+        &backup_id,
+        source_path,
+        source_name,
+        passphrase,
+        &mut files,
+        &mut skipped,
+    );
 
-    // Everything after this point runs in one block: on any error the half-written snapshot
-    // folder is removed, so failed backups never leave partial data behind.
-    let write_res: io::Result<BackupManifest> = (|| {
-        fs::create_dir_all(&snapshot_data_dir)?;
-        crate::security::protect_directory(&snapshot_dir)?;
-        crate::security::protect_directory(&snapshot_data_dir)?;
-
-        // Files that became unreadable since the scan are reported, not fatal.
-        files.retain(|f| match File::open(&f.absolute_path) {
-            Ok(_) => true,
-            Err(e) => {
-                skipped.push(SkippedEntry {
-                    path: f.relative_path.clone(),
-                    reason: e.to_string(),
-                });
-                false
-            }
-        });
-        let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
-        let total_files = files.len();
-
-        let mut salt_hex = None;
-        let mut encryption_algorithm = None;
-
-        if is_encrypted {
-            let pw = passphrase.unwrap();
-            let salt = generate_salt();
-            let mut key = derive_key(pw, &salt)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-            salt_hex = Some(hex::encode(salt));
-            encryption_algorithm = Some("AES-256-GCM / Argon2id".to_string());
-
-            // 3. Encrypt each file into an opaque <UUIDv4>.enc flat file
-            let encrypt_res: io::Result<()> = (|| {
-                for file_meta in &mut files {
-                    let stored_name = format!("{}.enc", uuid::Uuid::new_v4());
-                    file_meta.stored_filename = Some(stored_name.clone());
-                    let dest_path = snapshot_data_dir.join(&stored_name);
-                    encrypt_file_v2(&file_meta.absolute_path, &dest_path, &key, &salt)
-                        .map_err(io::Error::other)?;
-                    crate::security::protect_file(&dest_path)?;
-                }
-                Ok(())
-            })();
-
-            key.zeroize();
-            encrypt_res?;
-        } else {
-            // Plaintext copy
-            for file_meta in &files {
-                let dest_path = snapshot_data_dir.join(&file_meta.relative_path);
-
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
-                    crate::security::protect_directory(parent)?;
-                }
-
-                fs::copy(&file_meta.absolute_path, &dest_path)?;
-                crate::security::protect_file(&dest_path)?;
-            }
-        }
-
-        // 4. Construct and save the BackupManifest
-        let manifest = BackupManifest {
-            id: backup_id.clone(),
-            source_path: source_path.to_string_lossy().to_string(),
-            source_name,
-            created_at: Utc::now(),
-            total_files,
-            total_size_bytes,
-            is_encrypted,
-            encryption_algorithm,
-            salt_hex,
-            files,
-            manifest_version: if is_encrypted { Some(2) } else { Some(1) },
-        };
-
-        let manifest_json = serde_json::to_string_pretty(&manifest)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-        if is_encrypted {
-            // Encrypt manifest with SECBKP01 format and save as manifest.json.enc
-            let pw = passphrase.unwrap();
-            let enc_manifest_bytes = crate::encryption::encrypt_archive_payload_with_passphrase(
-                manifest_json.as_bytes(),
-                pw,
-            )
-            .map_err(io::Error::other)?;
-
-            let enc_manifest_path = snapshot_dir.join("manifest.json.enc");
-            let mut enc_manifest_file = File::create(&enc_manifest_path)?;
-            enc_manifest_file.write_all(&enc_manifest_bytes)?;
-            crate::security::protect_file(&enc_manifest_path)?;
-        } else {
-            // Save plaintext manifest.json for unencrypted backups
-            let manifest_path = snapshot_dir.join("manifest.json");
-            let mut manifest_file = File::create(&manifest_path)?;
-            manifest_file.write_all(manifest_json.as_bytes())?;
-            crate::security::protect_file(&manifest_path)?;
-        }
-
-        // 5. Persist snapshot records in the local SQLite catalog. A snapshot the catalog does not
-        //    know about cannot be synced or restored from history, so this is not optional.
-        let mut conn = crate::db::get_connection().map_err(io::Error::other)?;
-        crate::db::insert_snapshot(&mut conn, &manifest, "completed").map_err(io::Error::other)?;
-        Ok(manifest)
-    })();
-
-    let manifest = match write_res {
+    let manifest = match result {
         Ok(m) => m,
         Err(e) => {
             let _ = fs::remove_dir_all(&snapshot_dir);
@@ -490,16 +410,143 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         }
     };
 
-    let elapsed_millis = start_time.elapsed().as_millis();
-
     Ok(BackupResult {
         backup_id,
         manifest,
         target_directory: snapshot_dir.to_string_lossy().to_string(),
         is_encrypted,
-        elapsed_millis,
+        elapsed_millis: start_time.elapsed().as_millis(),
         skipped,
     })
+}
+
+/// Writes data files, manifest and catalog entry into an already-created snapshot folder.
+/// On error the caller removes the folder, so no half-written snapshot is left behind.
+fn write_snapshot(
+    snapshot_dir: &Path,
+    backup_id: &str,
+    source_path: &Path,
+    source_name: String,
+    passphrase: Option<&str>,
+    files: &mut Vec<FileMetadata>,
+    skipped: &mut Vec<SkippedEntry>,
+) -> io::Result<BackupManifest> {
+    let is_encrypted = passphrase.is_some();
+    let snapshot_data_dir = snapshot_dir.join("data");
+    fs::create_dir_all(&snapshot_data_dir)?;
+    crate::security::protect_directory(snapshot_dir)?;
+    crate::security::protect_directory(&snapshot_data_dir)?;
+
+    let mut salt_hex = None;
+    let mut encryption_algorithm = None;
+    let mut kept: Vec<FileMetadata> = Vec::with_capacity(files.len());
+
+    if let Some(pw) = passphrase {
+        let salt = generate_salt();
+        let mut key =
+            derive_key(pw, &salt).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+        salt_hex = Some(hex::encode(salt));
+        encryption_algorithm = Some("AES-256-GCM / Argon2id".to_string());
+
+        // 3. Encrypt each file into an opaque <UUIDv4>.enc file (SECBKP02 streaming format)
+        let encrypt_res: io::Result<()> = (|| {
+            for mut file_meta in files.drain(..) {
+                let source_file = match File::open(&file_meta.absolute_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        skipped.push(SkippedEntry {
+                            path: file_meta.relative_path.clone(),
+                            reason: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                let stored_name = format!("{}.enc", uuid::Uuid::new_v4());
+                let dest_path = snapshot_data_dir.join(&stored_name);
+                let mut reader = BufReader::new(source_file);
+                let mut writer = BufWriter::new(File::create(&dest_path)?);
+                let digest =
+                    encrypt_stream_v2(&mut reader, &mut writer, &key, &salt, DEFAULT_CHUNK_SIZE)
+                        .map_err(io::Error::other)?;
+                drop(writer);
+                crate::security::protect_file(&dest_path)?;
+                file_meta.stored_filename = Some(stored_name);
+                file_meta.sha256_hash = digest.sha256_hex;
+                file_meta.size_bytes = digest.plaintext_len;
+                kept.push(file_meta);
+            }
+            Ok(())
+        })();
+
+        key.zeroize();
+        encrypt_res?;
+    } else {
+        // Plaintext copy, preserving the folder structure
+        for mut file_meta in files.drain(..) {
+            let dest_path = snapshot_data_dir.join(&file_meta.relative_path);
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+                crate::security::protect_directory(parent)?;
+            }
+            if let Err(e) = File::open(&file_meta.absolute_path) {
+                skipped.push(SkippedEntry {
+                    path: file_meta.relative_path.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+            let (hash, len) = copy_and_hash(Path::new(&file_meta.absolute_path), &dest_path)?;
+            crate::security::protect_file(&dest_path)?;
+            file_meta.sha256_hash = hash;
+            file_meta.size_bytes = len;
+            kept.push(file_meta);
+        }
+    }
+
+    let total_size_bytes: u64 = kept.iter().map(|f| f.size_bytes).sum();
+
+    // 4. Construct and save the BackupManifest
+    let manifest = BackupManifest {
+        id: backup_id.to_string(),
+        source_path: source_path.to_string_lossy().to_string(),
+        source_name,
+        created_at: Utc::now(),
+        total_files: kept.len(),
+        total_size_bytes,
+        is_encrypted,
+        encryption_algorithm,
+        salt_hex,
+        files: kept,
+        manifest_version: if is_encrypted { Some(3) } else { Some(2) },
+    };
+
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    if let Some(pw) = passphrase {
+        let enc_manifest_bytes = crate::encryption::encrypt_archive_payload_with_passphrase(
+            manifest_json.as_bytes(),
+            pw,
+        )
+        .map_err(io::Error::other)?;
+        let enc_manifest_path = snapshot_dir.join("manifest.json.enc");
+        let mut enc_manifest_file = File::create(&enc_manifest_path)?;
+        enc_manifest_file.write_all(&enc_manifest_bytes)?;
+        crate::security::protect_file(&enc_manifest_path)?;
+    } else {
+        let manifest_path = snapshot_dir.join("manifest.json");
+        let mut manifest_file = File::create(&manifest_path)?;
+        manifest_file.write_all(manifest_json.as_bytes())?;
+        crate::security::protect_file(&manifest_path)?;
+    }
+
+    // 5. Persist snapshot records in the local SQLite catalog. A snapshot the catalog does not
+    //    know about cannot be synced or restored from history, so this is not optional.
+    let mut conn = crate::db::get_connection().map_err(io::Error::other)?;
+    crate::db::insert_snapshot(&mut conn, &manifest, "completed").map_err(io::Error::other)?;
+
+    Ok(manifest)
 }
 
 /// Reads all saved backup manifests from the local backup directory or SQLite catalog.
