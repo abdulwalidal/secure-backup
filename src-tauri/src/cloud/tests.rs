@@ -759,22 +759,7 @@ fn test_scopes_are_non_sensitive_only() {
 
 // ---- Drive helper regression tests ----
 
-use super::gdrive::GoogleDriveProvider as Gdp;
-
-#[test]
-fn test_http_status_errors_are_retryable() {
-    assert!(Gdp::is_retryable_cloud_error(
-        "Failed to list Google Drive files (429): rate limited"
-    ));
-    assert!(Gdp::is_retryable_cloud_error(
-        "Drive file upload failed (403): {\"reason\": \"userRateLimitExceeded\"}"
-    ));
-    assert!(!Gdp::is_retryable_cloud_error(
-        "Drive file upload failed (401): invalid credentials"
-    ));
-}
-
-use super::gdrive::{collect_paginated, escape_drive_q};
+use super::gdrive::{collect_paginated, escape_drive_q, parse_range_end, plaintext_cloud_name};
 
 #[test]
 fn test_drive_listing_follows_every_page() {
@@ -804,8 +789,6 @@ fn test_drive_query_escaping() {
     assert_eq!(escape_drive_q("a\\'b"), "a\\\\\\'b");
 }
 
-use super::gdrive::plaintext_cloud_name;
-
 #[test]
 fn test_plaintext_cloud_names_are_unique_opaque_and_accepted_at_restore() {
     let a = plaintext_cloud_name("README.md");
@@ -816,5 +799,24 @@ fn test_plaintext_cloud_names_are_unique_opaque_and_accepted_at_restore() {
     assert!(crate::restore::is_valid_opaque_stored_filename(&a));
     assert!(!crate::restore::is_valid_opaque_stored_filename(
         "README.md.bin"
+    ));
+}
+
+#[test]
+fn test_resumable_range_header_parsing() {
+    assert_eq!(parse_range_end("bytes=0-8388607"), Some(8388607));
+    assert_eq!(parse_range_end("garbage"), None);
+}
+
+#[test]
+fn test_http_status_errors_are_retryable() {
+    assert!(GoogleDriveProvider::is_retryable_cloud_error(
+        "Failed to list Google Drive files (429): rate limited"
+    ));
+    assert!(GoogleDriveProvider::is_retryable_cloud_error(
+        "Drive file upload failed (403): {\"reason\": \"userRateLimitExceeded\"}"
+    ));
+    assert!(!GoogleDriveProvider::is_retryable_cloud_error(
+        "Drive file upload failed (401): invalid credentials"
     ));
 }
