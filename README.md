@@ -40,14 +40,14 @@ Secure Backup is built around three ideas:
 
 | | |
 |---|---|
-| 🔐 **Client-side encryption** | AES-256-GCM, Argon2id key derivation, streaming 1 MiB chunks (memory use stays flat for any file size) |
-| ✅ **Verified restores** | Per-chunk authentication plus a SHA-256 check for every file; protection against swapped or downgraded manifests |
-| ☁️ **Google Drive off-site copy** | Uploads to a private *Secure Backup Vault* folder; resumable uploads for large files; the app can only see files it created (`drive.file` scope) |
-| 🧭 **Disaster recovery** | Rebuild your snapshot list from Google Drive on a brand-new machine, then restore |
-| 🧹 **Smart exclusions** | Skips `node_modules`, `.git`, build folders and OS junk by default; add your own glob patterns like `*.log` or `docs/*.tmp` |
-| 🛟 **Safe restore options** | *Skip* existing files (default), *Keep Both* (`name (restored 1).ext`) or *Overwrite* with confirmation |
-| 🔑 **Passphrase tools** | Strong passphrase generator and a "test passphrase" check before you restore |
-| 🖥️ **Native and lightweight** | Rust core with a Tauri 2 desktop shell: small download, low memory use |
+| **Client-side encryption** | AES-256-GCM, Argon2id key derivation, streaming 1 MiB chunks (memory use stays flat for any file size) |
+| **Verified restores** | Per-chunk authentication plus a SHA-256 check for every file; protection against swapped or downgraded manifests |
+| **Google Drive off-site copy** | Uploads to a private *Secure Backup Vault* folder; resumable uploads for large files; the app can only see files it created (`drive.file` scope) |
+| **Disaster recovery** | Rebuild your snapshot list from Google Drive on a brand-new machine, then restore |
+| **Smart exclusions** | Skips `node_modules`, `.git`, build folders and OS junk by default; add your own glob patterns like `*.log` or `docs/*.tmp` |
+| **Safe restore options** | *Skip* existing files (default), *Keep Both* (`name (restored 1).ext`) or *Overwrite* with confirmation |
+| **Passphrase tools** | Strong passphrase generator and a "test passphrase" check before you restore |
+| **Native and lightweight** | Rust core with a Tauri 2 desktop shell: small download, low memory use |
 
 ## Screenshots
 
