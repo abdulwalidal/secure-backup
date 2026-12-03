@@ -242,8 +242,9 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
         success("Backup Complete", `Snapshot ${res.backup_id} created successfully.`);
       }
 
-      // Auto-upload to Google Drive if enabled & connected
-      if (autoSyncGoogleDrive && isGoogleDriveConnected) {
+      // Auto-upload to Google Drive if enabled & connected. Unencrypted backups are never
+      // uploaded automatically: that would put readable copies of the files in the cloud.
+      if (autoSyncGoogleDrive && isGoogleDriveConnected && res.is_encrypted) {
         setIsSyncingCloud(true);
         setCloudUploadError(null);
         try {
@@ -275,6 +276,13 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   };
 
   const handleManualSync = async (snapshotId: string) => {
+    if (backupResult && !backupResult.is_encrypted) {
+      const ok = await tauriApi.confirm(
+        "This snapshot is NOT encrypted. Uploading it puts readable copies of your files (and their names) in Google Drive.\n\nUpload anyway?",
+        "Upload unencrypted backup?"
+      );
+      if (!ok) return;
+    }
     setIsSyncingCloud(true);
     setCloudUploadError(null);
     try {
@@ -285,7 +293,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
       setCloudUploadSummary(summary);
       success(
         "Uploaded to Google Drive",
-        `Encrypted snapshot synced to Google Drive (${summary.files_uploaded} files, ${formatBytes(
+        `${backupResult?.is_encrypted === false ? "Snapshot" : "Encrypted snapshot"} synced to Google Drive (${summary.files_uploaded} files, ${formatBytes(
           summary.total_bytes_uploaded
         )}).`
       );
@@ -493,7 +501,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                   <h3 className="text-sm font-semibold text-zinc-100">
                     AES-256 GCM
                   </h3>
-                  <p className="text-xs text-zinc-400">Zero-knowledge cipher</p>
+                  <p className="text-xs text-zinc-400">Client-side encryption</p>
                 </div>
               </div>
               <label className="relative inline-flex items-center cursor-pointer">
@@ -591,7 +599,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
                   Backup will be created unencrypted. Enable AES-256 for maximum
-                  privacy and zero-knowledge protection.
+                  privacy. Unencrypted backups are never uploaded to the cloud automatically.
                 </span>
               </div>
             )}
@@ -633,7 +641,9 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
               </div>
               <p className="text-[11px] text-zinc-400 leading-relaxed">
                 {isGoogleDriveConnected
-                  ? autoSyncGoogleDrive
+                  ? !isEncrypted
+                    ? "Encryption is off, so this backup will NOT be uploaded automatically. You can still upload it manually afterwards."
+                    : autoSyncGoogleDrive
                     ? "Will automatically upload the encrypted snapshot to Google Drive upon completion."
                     : "Automatic upload to Google Drive is disabled."
                   : "Connect your Google Drive in Settings to automatically upload encrypted backups off-site."}
@@ -727,7 +737,9 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
             </div>
 
             <div>
-              <span className="text-zinc-500 block">Encrypted Size</span>
+              <span className="text-zinc-500 block">
+                {backupResult.is_encrypted ? "Encrypted Data" : "Data Size"}
+              </span>
               <span className="font-mono text-zinc-200 font-semibold text-sm mt-0.5 block">
                 {formatBytes(backupResult.manifest.total_size_bytes)}
               </span>
@@ -735,7 +747,11 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
 
             <div>
               <span className="text-zinc-500 block">Cipher Status</span>
-              <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-emerald-400">
+              <span
+                className={`inline-flex items-center gap-1 mt-1 text-[11px] font-medium ${
+                  backupResult.is_encrypted ? "text-emerald-400" : "text-amber-400"
+                }`}
+              >
                 <Lock className="w-3 h-3" />
                 {backupResult.is_encrypted ? "AES-256 (Argon2id)" : "Plaintext"}
               </span>
@@ -771,7 +787,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                 </div>
                 <div>
                   <h5 className="text-xs font-semibold text-indigo-200">
-                    Uploading Encrypted Snapshot to Google Drive...
+                    Uploading {backupResult.is_encrypted ? "Encrypted " : ""}Snapshot to Google Drive...
                   </h5>
                   <p className="text-[11px] text-zinc-400">
                     Sending {backupResult.manifest.total_files} files ({formatBytes(backupResult.manifest.total_size_bytes)}) to "Secure Backup Vault". This may take a moment depending on network speed.
@@ -796,7 +812,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                     ✓ Google Drive Cloud Backup Verified
                   </h5>
                   <p className="text-[11px] text-zinc-400">
-                    All {cloudUploadSummary.files_uploaded} files ({formatBytes(cloudUploadSummary.total_bytes_uploaded)}) and encrypted manifest are securely stored in your Google Drive vault.
+                    All {cloudUploadSummary.files_uploaded} files ({formatBytes(cloudUploadSummary.total_bytes_uploaded)}) and the {backupResult.is_encrypted ? "encrypted " : ""}manifest are stored in your Google Drive vault and their sizes were verified.
                   </p>
                 </div>
               </div>
