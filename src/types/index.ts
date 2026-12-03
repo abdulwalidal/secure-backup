@@ -123,6 +123,8 @@ export interface DatabaseSnapshot {
   encryption_algorithm?: string;
   manifest_path?: string;
   cloud_synced?: boolean;
+  /** "completed" for local snapshots, "cloud_only" for snapshots imported from the cloud. */
+  status?: string;
 }
 
 export interface DatabaseSnapshotFile {
@@ -154,10 +156,11 @@ export interface RestoreOptions {
   snapshot_id: string;
   destination_path: string;
   passphrase?: string;
-  source_type: "local" | "google_drive";
+  source_type: RestoreSourceType;
   conflict_policy?: ConflictPolicy;
 }
 
+export type RestoreSourceType = "local" | "google_drive";
 export type ConflictPolicy = "skip" | "rename" | "overwrite";
 
 export interface UploadSummary {
