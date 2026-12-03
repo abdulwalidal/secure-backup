@@ -1366,9 +1366,10 @@ impl CloudProvider for GoogleDriveProvider {
 
     fn get_status(&self, conn: &Connection) -> Result<CloudConnectionStatus, String> {
         let access_token = get_setting(conn, GDRIVE_SETTING_ACCESS_TOKEN)?;
+        let refresh_token = get_setting(conn, GDRIVE_SETTING_REFRESH_TOKEN)?;
         let email = get_setting(conn, GDRIVE_SETTING_USER_EMAIL)?;
 
-        let is_connected = access_token.is_some();
+        let is_connected = access_token.is_some() || refresh_token.is_some();
 
         Ok(CloudConnectionStatus {
             provider_type: CloudProviderType::GoogleDrive,
@@ -1377,7 +1378,7 @@ impl CloudProvider for GoogleDriveProvider {
             is_supported: true,
             account_email: if is_connected { email } else { None },
             storage_used_bytes: None,
-            storage_total_bytes: Some(15 * 1024 * 1024 * 1024),
+            storage_total_bytes: None,
         })
     }
 
@@ -1593,143 +1594,30 @@ impl CloudProvider for GoogleDriveProvider {
         conn: &Connection,
     ) -> Result<Vec<super::RemoteSnapshotSummary>, String> {
         let access_token = Self::get_valid_access_token(conn)?;
-
         let vault_id = match Self::find_vault_id(&access_token)? {
             Some(vid) => vid,
             None => return Ok(Vec::new()),
         };
 
-        // List all snapshot subfolders inside the vault
         let snapshot_folders = Self::list_children(
             &access_token,
             &vault_id,
-            Some("mimeType = 'application/vnd.google-apps.folder'"),
+            Some(&format!("mimeType = '{}'", FOLDER_MIME)),
         )?;
 
         let mut summaries = Vec::new();
-
         for (folder_id, folder_name) in snapshot_folders {
-            let enc_manifest_files = Self::list_children(
+            match Self::summarize_remote_folder(
+                conn,
                 &access_token,
+                &vault_id,
                 &folder_id,
-                Some("name = 'manifest.json.enc'"),
-            )?;
-            let plain_manifest_files = if enc_manifest_files.is_empty() {
-                Self::list_children(&access_token, &folder_id, Some("name = 'manifest.json'"))?
-            } else {
-                Vec::new()
-            };
-
-            if let Some((_enc_id, _)) = enc_manifest_files.first() {
-                // Encrypted manifest found
-                let db_row = conn
-                    .query_row(
-                        "SELECT id, source_name, created_at, total_files, total_size_bytes, is_encrypted, encryption_algorithm FROM snapshots WHERE id = ?1",
-                        rusqlite::params![folder_name],
-                        |row| {
-                            let is_enc_int: i64 = row.get(5)?;
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, i64>(3)? as usize,
-                                row.get::<_, i64>(4)? as u64,
-                                is_enc_int != 0,
-                                row.get::<_, Option<String>>(6)?,
-                            ))
-                        },
-                    )
-                    .ok();
-
-                if let Some((snap_id, src_name, created, files_count, size_bytes, is_enc, algo)) =
-                    db_row
-                {
-                    summaries.push(super::RemoteSnapshotSummary {
-                        snapshot_id: snap_id,
-                        source_name: src_name,
-                        created_at: created,
-                        total_files: files_count,
-                        total_size_bytes: size_bytes,
-                        is_encrypted: is_enc,
-                        encryption_algorithm: algo,
-                        provider: "Google Drive".to_string(),
-                        vault_folder_id: vault_id.clone(),
-                        snapshot_folder_id: folder_id,
-                        is_imported: true,
-                    });
-                } else {
-                    // Safe presentation for fresh install without guessing sensitive contents
-                    let created_at_display = Self::parse_timestamp_from_snapshot_id(&folder_name)
-                        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-
-                    summaries.push(super::RemoteSnapshotSummary {
-                        snapshot_id: folder_name.clone(),
-                        source_name: "Encrypted Snapshot (metadata locked)".to_string(),
-                        created_at: created_at_display,
-                        total_files: 0,
-                        total_size_bytes: 0,
-                        is_encrypted: true,
-                        encryption_algorithm: Some("AES-256-GCM / Argon2id".to_string()),
-                        provider: "Google Drive".to_string(),
-                        vault_folder_id: vault_id.clone(),
-                        snapshot_folder_id: folder_id,
-                        is_imported: false,
-                    });
-                }
-            } else if let Some((manifest_id, _)) = plain_manifest_files.first() {
-                if let Ok(manifest_bytes) = Self::download_file_bytes(&access_token, manifest_id) {
-                    if manifest_bytes.starts_with(crate::encryption::MAGIC_HEADER) {
-                        let is_imported: bool = conn
-                            .query_row(
-                                "SELECT 1 FROM snapshots WHERE id = ?1",
-                                rusqlite::params![folder_name],
-                                |_| Ok(()),
-                            )
-                            .is_ok();
-
-                        let created_at_display =
-                            Self::parse_timestamp_from_snapshot_id(&folder_name)
-                                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-
-                        summaries.push(super::RemoteSnapshotSummary {
-                            snapshot_id: folder_name.clone(),
-                            source_name: "Encrypted Snapshot (metadata locked)".to_string(),
-                            created_at: created_at_display,
-                            total_files: 0,
-                            total_size_bytes: 0,
-                            is_encrypted: true,
-                            encryption_algorithm: Some("AES-256-GCM / Argon2id".to_string()),
-                            provider: "Google Drive".to_string(),
-                            vault_folder_id: vault_id.clone(),
-                            snapshot_folder_id: folder_id,
-                            is_imported,
-                        });
-                    } else if let Ok(manifest) =
-                        serde_json::from_slice::<crate::models::BackupManifest>(&manifest_bytes)
-                    {
-                        let is_imported: bool = conn
-                            .query_row(
-                                "SELECT 1 FROM snapshots WHERE id = ?1",
-                                rusqlite::params![manifest.id],
-                                |_| Ok(()),
-                            )
-                            .is_ok();
-
-                        summaries.push(super::RemoteSnapshotSummary {
-                            snapshot_id: manifest.id,
-                            source_name: manifest.source_name,
-                            created_at: manifest.created_at.to_rfc3339(),
-                            total_files: manifest.total_files,
-                            total_size_bytes: manifest.total_size_bytes,
-                            is_encrypted: manifest.is_encrypted,
-                            encryption_algorithm: manifest.encryption_algorithm,
-                            provider: "Google Drive".to_string(),
-                            vault_folder_id: vault_id.clone(),
-                            snapshot_folder_id: folder_id,
-                            is_imported,
-                        });
-                    }
-                }
+                &folder_name,
+            ) {
+                Ok(Some(summary)) => summaries.push(summary),
+                Ok(None) => {}
+                // One unreadable folder should not hide every other snapshot.
+                Err(e) => eprintln!("Skipping cloud folder '{}': {}", folder_name, e),
             }
         }
 
@@ -1739,7 +1627,6 @@ impl CloudProvider for GoogleDriveProvider {
 
     fn rebuild_catalog_from_cloud(&self, conn: &mut Connection) -> Result<usize, String> {
         let access_token = Self::get_valid_access_token(conn)?;
-
         let vault_id = match Self::find_vault_id(&access_token)? {
             Some(vid) => vid,
             None => return Ok(0),
@@ -1748,143 +1635,204 @@ impl CloudProvider for GoogleDriveProvider {
         let snapshot_folders = Self::list_children(
             &access_token,
             &vault_id,
-            Some("mimeType = 'application/vnd.google-apps.folder'"),
+            Some(&format!("mimeType = '{}'", FOLDER_MIME)),
         )?;
 
         let mut imported_count = 0;
-
         for (folder_id, folder_name) in snapshot_folders {
-            let enc_manifest_files = Self::list_children(
-                &access_token,
-                &folder_id,
-                Some("name = 'manifest.json.enc'"),
-            )?;
-            let plain_manifest_files = if enc_manifest_files.is_empty() {
-                Self::list_children(&access_token, &folder_id, Some("name = 'manifest.json'"))?
-            } else {
-                Vec::new()
+            if crate::security::validate_snapshot_id(&folder_name).is_err() {
+                continue;
+            }
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM snapshots WHERE id = ?1",
+                    rusqlite::params![folder_name],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if exists {
+                crate::db::mark_snapshot_synced(conn, &folder_name)?;
+                continue;
+            }
+
+            let children = Self::list_children(&access_token, &folder_id, None)?;
+            let enc_manifest = children.iter().find(|(_, n)| n == "manifest.json.enc");
+            let plain_manifest = children.iter().find(|(_, n)| n == "manifest.json");
+
+            let created_at = Self::parse_timestamp_from_snapshot_id(&folder_name)
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+            if enc_manifest.is_some() {
+                insert_locked_cloud_snapshot(conn, &folder_name, &created_at)?;
+                imported_count += 1;
+                continue;
+            }
+
+            let Some((manifest_id, _)) = plain_manifest else {
+                continue; // incomplete upload: no manifest yet
             };
+            let manifest_bytes = Self::download_file_bytes(&access_token, manifest_id)?;
+            if manifest_bytes.starts_with(crate::encryption::MAGIC_HEADER) {
+                insert_locked_cloud_snapshot(conn, &folder_name, &created_at)?;
+                imported_count += 1;
+                continue;
+            }
+            let Ok(manifest) =
+                serde_json::from_slice::<crate::models::BackupManifest>(&manifest_bytes)
+            else {
+                continue;
+            };
+            if manifest.id != folder_name {
+                continue; // manifest does not belong to this folder
+            }
 
-            if let Some((_enc_id, _)) = enc_manifest_files.first() {
-                let exists: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM snapshots WHERE id = ?1",
-                        rusqlite::params![folder_name],
-                        |_| Ok(()),
-                    )
-                    .is_ok();
+            crate::db::insert_snapshot(conn, &manifest, "cloud_only")?;
+            crate::db::mark_snapshot_synced(conn, &manifest.id)?;
 
-                if exists {
-                    crate::db::mark_snapshot_synced(conn, &folder_name)?;
-                } else {
-                    let created_at_str = chrono::Utc::now().to_rfc3339();
-                    conn.execute(
-                        r#"
-                        INSERT INTO snapshots (
-                            id, source_path, source_name, created_at,
-                            total_files, total_size_bytes, is_encrypted,
-                            encryption_algorithm, salt_hex, status, cloud_synced
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
-                        "#,
-                        rusqlite::params![
-                            folder_name,
-                            "",
-                            "Encrypted Snapshot (metadata locked)",
-                            created_at_str,
-                            0i64,
-                            0i64,
-                            1i64,
-                            "AES-256-GCM / Argon2id",
-                            Option::<String>::None,
-                            "cloud_only",
-                        ],
-                    )
-                    .map_err(|e| format!("Failed to insert cloud snapshot: {}", e))?;
-                    imported_count += 1;
-                }
-            } else if let Some((manifest_id, _)) = plain_manifest_files.first() {
-                if let Ok(manifest_bytes) = Self::download_file_bytes(&access_token, manifest_id) {
-                    if manifest_bytes.starts_with(crate::encryption::MAGIC_HEADER) {
-                        let exists: bool = conn
-                            .query_row(
-                                "SELECT 1 FROM snapshots WHERE id = ?1",
-                                rusqlite::params![folder_name],
-                                |_| Ok(()),
-                            )
-                            .is_ok();
-
-                        if !exists {
-                            let created_at_str = chrono::Utc::now().to_rfc3339();
-                            conn.execute(
-                                r#"
-                                INSERT INTO snapshots (
-                                    id, source_path, source_name, created_at,
-                                    total_files, total_size_bytes, is_encrypted,
-                                    encryption_algorithm, salt_hex, status, cloud_synced
-                                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
-                                "#,
-                                rusqlite::params![
-                                    folder_name,
-                                    "",
-                                    "Encrypted Snapshot (metadata locked)",
-                                    created_at_str,
-                                    0i64,
-                                    0i64,
-                                    1i64,
-                                    "AES-256-GCM / Argon2id",
-                                    Option::<String>::None,
-                                    "cloud_only",
-                                ],
-                            )
-                            .map_err(|e| format!("Failed to insert cloud snapshot: {}", e))?;
-                            imported_count += 1;
-                        }
-                    } else if let Ok(manifest) =
-                        serde_json::from_slice::<crate::models::BackupManifest>(&manifest_bytes)
-                    {
-                        let exists: bool = conn
-                            .query_row(
-                                "SELECT 1 FROM snapshots WHERE id = ?1",
-                                rusqlite::params![manifest.id],
-                                |_| Ok(()),
-                            )
-                            .is_ok();
-
-                        if !exists {
-                            crate::db::insert_snapshot(conn, &manifest, "completed")?;
-                            crate::db::mark_snapshot_synced(conn, &manifest.id)?;
-
-                            if let Ok(remote_files) =
-                                Self::list_children(&access_token, &folder_id, None)
-                            {
-                                for file in &manifest.files {
-                                    let legacy_name = std::path::Path::new(&file.relative_path)
-                                        .file_name()
-                                        .map(|s| s.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    let stored_name =
-                                        file.stored_filename.clone().unwrap_or(legacy_name);
-
-                                    if let Some((remote_id, _)) =
-                                        remote_files.iter().find(|(_, name)| name == &stored_name)
-                                    {
-                                        let _ = crate::db::mark_file_synced(
-                                            conn,
-                                            &manifest.id,
-                                            &file.relative_path,
-                                            remote_id,
-                                        );
-                                    }
-                                }
-                            }
-
-                            imported_count += 1;
-                        }
-                    }
+            for file in &manifest.files {
+                let legacy_name = std::path::Path::new(&file.relative_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let wanted = file.stored_filename.clone().unwrap_or(legacy_name);
+                if let Some((remote_id, _)) = children.iter().find(|(_, name)| name == &wanted) {
+                    let _ = crate::db::mark_file_synced(
+                        conn,
+                        &manifest.id,
+                        &file.relative_path,
+                        remote_id,
+                    );
                 }
             }
+
+            imported_count += 1;
         }
 
         Ok(imported_count)
     }
+}
+
+impl GoogleDriveProvider {
+    fn summarize_remote_folder(
+        conn: &Connection,
+        access_token: &str,
+        vault_id: &str,
+        folder_id: &str,
+        folder_name: &str,
+    ) -> Result<Option<super::RemoteSnapshotSummary>, String> {
+        let manifests = Self::list_children(
+            access_token,
+            folder_id,
+            Some("(name = 'manifest.json.enc' or name = 'manifest.json')"),
+        )?;
+        let enc = manifests.iter().find(|(_, n)| n == "manifest.json.enc");
+        let plain = manifests.iter().find(|(_, n)| n == "manifest.json");
+        let created_fallback = Self::parse_timestamp_from_snapshot_id(folder_name)
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+        let catalog_row = conn
+            .query_row(
+                "SELECT source_name, created_at, total_files, total_size_bytes, is_encrypted, encryption_algorithm, status FROM snapshots WHERE id = ?1",
+                rusqlite::params![folder_name],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as usize,
+                        row.get::<_, i64>(3)? as u64,
+                        row.get::<_, i64>(4)? != 0,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .ok();
+
+        let locked = |is_imported: bool| super::RemoteSnapshotSummary {
+            snapshot_id: folder_name.to_string(),
+            source_name: "Encrypted Snapshot (metadata locked)".to_string(),
+            created_at: created_fallback.clone(),
+            total_files: 0,
+            total_size_bytes: 0,
+            is_encrypted: true,
+            encryption_algorithm: Some("AES-256-GCM / Argon2id".to_string()),
+            provider: "Google Drive".to_string(),
+            vault_folder_id: vault_id.to_string(),
+            snapshot_folder_id: folder_id.to_string(),
+            is_imported,
+        };
+
+        if let Some((src, created, files, size, is_enc, algo)) = catalog_row.clone() {
+            if enc.is_some() || plain.is_some() {
+                return Ok(Some(super::RemoteSnapshotSummary {
+                    snapshot_id: folder_name.to_string(),
+                    source_name: src,
+                    created_at: created,
+                    total_files: files,
+                    total_size_bytes: size,
+                    is_encrypted: is_enc,
+                    encryption_algorithm: algo,
+                    provider: "Google Drive".to_string(),
+                    vault_folder_id: vault_id.to_string(),
+                    snapshot_folder_id: folder_id.to_string(),
+                    is_imported: true,
+                }));
+            }
+        }
+
+        if enc.is_some() {
+            return Ok(Some(locked(false)));
+        }
+        let Some((manifest_id, _)) = plain else {
+            return Ok(None);
+        };
+        let bytes = Self::download_file_bytes(access_token, manifest_id)?;
+        if bytes.starts_with(crate::encryption::MAGIC_HEADER) {
+            return Ok(Some(locked(false)));
+        }
+        let manifest: crate::models::BackupManifest =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Unreadable manifest: {}", e))?;
+        Ok(Some(super::RemoteSnapshotSummary {
+            snapshot_id: manifest.id,
+            source_name: manifest.source_name,
+            created_at: manifest.created_at.to_rfc3339(),
+            total_files: manifest.total_files,
+            total_size_bytes: manifest.total_size_bytes,
+            is_encrypted: manifest.is_encrypted,
+            encryption_algorithm: manifest.encryption_algorithm,
+            provider: "Google Drive".to_string(),
+            vault_folder_id: vault_id.to_string(),
+            snapshot_folder_id: folder_id.to_string(),
+            is_imported: false,
+        }))
+    }
+}
+
+fn insert_locked_cloud_snapshot(
+    conn: &Connection,
+    snapshot_id: &str,
+    created_at: &str,
+) -> Result<(), String> {
+    conn.execute(
+        r#"
+        INSERT INTO snapshots (
+            id, source_path, source_name, created_at,
+            total_files, total_size_bytes, is_encrypted,
+            encryption_algorithm, salt_hex, status, cloud_synced
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
+        "#,
+        rusqlite::params![
+            snapshot_id,
+            "",
+            "Encrypted Snapshot (metadata locked)",
+            created_at,
+            0i64,
+            0i64,
+            1i64,
+            "AES-256-GCM / Argon2id",
+            Option::<String>::None,
+            "cloud_only",
+        ],
+    )
+    .map_err(|e| format!("Failed to insert cloud snapshot: {}", e))?;
+    Ok(())
 }

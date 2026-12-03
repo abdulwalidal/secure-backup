@@ -88,36 +88,29 @@ export const tauriApi = {
     });
   },
 
+  /**
+   * Snapshot list for the UI: the SQLite catalog, plus any snapshot folders on disk the
+   * catalog does not know about (e.g. after the catalog was reset).
+   */
   async getBackupHistory(): Promise<DatabaseSnapshot[]> {
-    try {
-      const records = await invokeCommand<DatabaseSnapshot[]>(
-        "get_database_snapshots"
-      );
-      if (Array.isArray(records) && records.length > 0) {
-        return records;
-      }
-    } catch (e) {
-      console.warn("get_database_snapshots failed, trying fallback:", e);
-    }
+    const [records, manifests] = await Promise.all([
+      invokeCommand<DatabaseSnapshot[]>("get_database_snapshots").catch((e) => {
+        console.warn("get_database_snapshots failed:", e);
+        return [] as DatabaseSnapshot[];
+      }),
+      invokeCommand<DatabaseSnapshot[]>("get_backup_history").catch((e) => {
+        console.warn("get_backup_history failed:", e);
+        return [] as DatabaseSnapshot[];
+      }),
+    ]);
 
-    // Fallback to legacy filesystem manifest listing
-    try {
-      const manifests = await invokeCommand<
-        Array<{
-          id: string;
-          source_path: string;
-          source_name: string;
-          created_at: string;
-          total_files: number;
-          total_size_bytes: number;
-          is_encrypted: boolean;
-          encryption_algorithm?: string;
-        }>
-      >("get_backup_history");
-      return Array.isArray(manifests) ? (manifests as DatabaseSnapshot[]) : [];
-    } catch {
-      return [];
+    const byId = new Map<string, DatabaseSnapshot>();
+    for (const r of Array.isArray(records) ? records : []) byId.set(r.id, r);
+    for (const m of Array.isArray(manifests) ? manifests : []) {
+      if (!byId.has(m.id)) byId.set(m.id, { ...m, status: "completed" });
     }
+    const time = (s: DatabaseSnapshot) => new Date(s.created_at).getTime() || 0;
+    return [...byId.values()].sort((a, b) => time(b) - time(a));
   },
 
   async getSnapshotFiles(snapshotId: string): Promise<DatabaseSnapshotFile[]> {
