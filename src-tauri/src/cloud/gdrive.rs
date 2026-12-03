@@ -1071,6 +1071,25 @@ impl GoogleDriveProvider {
         None
     }
 
+    /// Deletes a Drive file this app created. A file that is already gone counts as success.
+    pub fn delete_file(access_token: &str, file_id: &str) -> Result<(), String> {
+        let client = http_client(Some(Duration::from_secs(30)))?;
+        let res = client
+            .delete(format!(
+                "{}/{}",
+                DRIVE_FILES_URL,
+                urlencode_path_segment(file_id)
+            ))
+            .bearer_auth(access_token)
+            .send()
+            .map_err(|e| format!("Delete request failed: {}", e))?;
+        if res.status().is_success() || res.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(http_error("Failed to delete remote file", res))
+        }
+    }
+
     /// Downloads the raw bytes of a file from Google Drive.
     pub fn download_file_bytes(access_token: &str, file_id: &str) -> Result<Vec<u8>, String> {
         let retry_config = RetryConfig::default();
@@ -1109,6 +1128,10 @@ impl GoogleDriveProvider {
 
         Ok(bytes.to_vec())
     }
+}
+
+fn urlencode_path_segment(segment: &str) -> String {
+    url::form_urlencoded::byte_serialize(segment.as_bytes()).collect()
 }
 
 /// Returns true for a single, non-traversing path component (used for legacy stored names).
@@ -1177,39 +1200,65 @@ impl CloudProvider for GoogleDriveProvider {
         snapshot_id: &str,
     ) -> Result<super::UploadSummary, String> {
         crate::security::validate_snapshot_id(snapshot_id)?;
-        let access_token = Self::get_valid_access_token(conn)?;
 
-        // 1. Locate local snapshot folder
+        // 1. Locate local snapshot folder and its manifest
         let snapshot_dir = crate::backup::get_backups_dir().join(snapshot_id);
-        if !snapshot_dir.exists() {
+        if !snapshot_dir.is_dir() {
             return Err(format!(
-                "Snapshot directory does not exist locally: {:?}",
-                snapshot_dir
+                "Snapshot '{}' does not exist in local storage, so it cannot be uploaded.",
+                snapshot_id
+            ));
+        }
+        let enc_manifest_path = snapshot_dir.join("manifest.json.enc");
+        let manifest_path = snapshot_dir.join("manifest.json");
+        let is_encrypted = enc_manifest_path.exists();
+        if !is_encrypted && !manifest_path.exists() {
+            return Err(format!("Snapshot '{}' has no manifest.", snapshot_id));
+        }
+
+        // 2. Files from the catalog
+        let file_records = crate::db::get_snapshot_files(conn, snapshot_id)?;
+        let catalog_has_snapshot = conn
+            .query_row(
+                "SELECT 1 FROM snapshots WHERE id = ?1",
+                rusqlite::params![snapshot_id],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !catalog_has_snapshot {
+            return Err(format!(
+                "Snapshot '{}' is not in the local catalog, so its file list is unknown.",
+                snapshot_id
             ));
         }
 
-        // 2. Find or create root vault folder: "Secure Backup Vault"
-        let vault_id = Self::find_or_create_folder(&access_token, VAULT_FOLDER_NAME, None)?;
+        let access_token = Self::get_valid_access_token(conn)?;
 
-        // 3. Find or create snapshot subfolder
+        // 3. Vault + snapshot folders, and what is already there (resume after partial syncs)
+        let vault_id = Self::find_or_create_folder(&access_token, VAULT_FOLDER_NAME, None)?;
         let snapshot_folder_id =
             Self::find_or_create_folder(&access_token, snapshot_id, Some(&vault_id))?;
-
-        // 4. Query files from SQLite for this snapshot
-        let file_records = crate::db::get_snapshot_files(conn, snapshot_id)?;
-        let mut files_uploaded = 0;
-        let mut total_bytes_uploaded = 0u64;
+        let existing = Self::list_children(&access_token, &snapshot_folder_id, None)?;
+        let existing_names: std::collections::HashMap<String, String> = existing
+            .iter()
+            .map(|(id, name)| (name.clone(), id.clone()))
+            .collect();
 
         let data_dir = snapshot_dir.join("data");
-
-        let is_encrypted = snapshot_dir.join("manifest.json.enc").exists();
+        let mut files_uploaded = 0usize;
+        let mut total_bytes_uploaded = 0u64;
+        let mut failures: Vec<String> = Vec::new();
         let mut cloud_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
 
         for file in &file_records {
-            // Where the payload lives locally, and the unique opaque name it gets in Drive.
-            let (file_path, cloud_name) = if is_encrypted {
+            // Where the payload lives locally, and the opaque name it gets in Drive.
+            let (local_path, cloud_name) = if is_encrypted {
                 if !is_safe_single_component(&file.stored_filename) {
+                    failures.push(format!(
+                        "{}: invalid stored file name in catalog",
+                        file.relative_path
+                    ));
                     continue;
                 }
                 (
@@ -1219,57 +1268,88 @@ impl CloudProvider for GoogleDriveProvider {
             } else {
                 match safe_join(&data_dir, &file.relative_path) {
                     Some(p) => (p, plaintext_cloud_name(&file.relative_path)),
-                    None => continue,
+                    None => {
+                        failures.push(format!("{}: unsafe path in catalog", file.relative_path));
+                        continue;
+                    }
                 }
             };
             cloud_names.insert(file.relative_path.clone(), cloud_name.clone());
 
-            if file.cloud_synced {
+            if let Some(remote_id) = existing_names.get(&cloud_name) {
+                if !file.cloud_synced {
+                    crate::db::mark_file_synced(conn, snapshot_id, &file.relative_path, remote_id)?;
+                }
                 files_uploaded += 1;
-                total_bytes_uploaded += file.size_bytes;
-                continue;
-            }
-            if !file_path.is_file() {
+                total_bytes_uploaded += std::fs::metadata(&local_path)
+                    .map(|m| m.len())
+                    .unwrap_or(file.size_bytes);
                 continue;
             }
 
-            let bytes = std::fs::read(&file_path)
-                .map_err(|e| format!("Failed to read file {:?}: {}", file_path, e))?;
+            if !local_path.is_file() {
+                failures.push(format!(
+                    "{}: local backup copy is missing",
+                    file.relative_path
+                ));
+                continue;
+            }
 
-            let remote_id = Self::upload_file_multipart(
+            let bytes = match std::fs::read(&local_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    failures.push(format!("{}: {}", file.relative_path, e));
+                    continue;
+                }
+            };
+            match Self::upload_file_multipart(
                 &access_token,
                 &snapshot_folder_id,
                 &cloud_name,
                 &bytes,
                 "application/octet-stream",
-            )?;
-
-            // Update SQLite ledger immediately
-            crate::db::mark_file_synced(conn, snapshot_id, &file.relative_path, &remote_id)?;
-            files_uploaded += 1;
-            total_bytes_uploaded += bytes.len() as u64;
+            ) {
+                Ok(remote_id) => {
+                    crate::db::mark_file_synced(
+                        conn,
+                        snapshot_id,
+                        &file.relative_path,
+                        &remote_id,
+                    )?;
+                    files_uploaded += 1;
+                    total_bytes_uploaded += bytes.len() as u64;
+                }
+                Err(e) => failures.push(format!("{}: {}", file.relative_path, e)),
+            }
         }
 
-        // 5. Upload manifest (encrypted manifest.json.enc for encrypted snapshots, or manifest.json for unencrypted)
-        let enc_manifest_path = snapshot_dir.join("manifest.json.enc");
-        let manifest_path = snapshot_dir.join("manifest.json");
+        if !failures.is_empty() {
+            let mut msg = format!(
+                "Uploaded {} of {} files to Google Drive; {} failed. The snapshot is NOT marked as synced. Run sync again to retry.",
+                files_uploaded,
+                file_records.len(),
+                failures.len()
+            );
+            for f in failures.iter().take(10) {
+                msg.push_str("\n• ");
+                msg.push_str(f);
+            }
+            if failures.len() > 10 {
+                msg.push_str(&format!("\n• …and {} more", failures.len() - 10));
+            }
+            return Err(msg);
+        }
 
-        if enc_manifest_path.exists() {
-            let manifest_bytes = std::fs::read(&enc_manifest_path).map_err(|e| {
+        // 4. Upload the manifest last, so a cloud snapshot is only restorable once complete.
+        let (manifest_name, manifest_bytes, mime) = if is_encrypted {
+            let bytes = std::fs::read(&enc_manifest_path).map_err(|e| {
                 format!(
                     "Failed to read encrypted manifest {:?}: {}",
                     enc_manifest_path, e
                 )
             })?;
-            let _ = Self::upload_file_multipart(
-                &access_token,
-                &snapshot_folder_id,
-                "manifest.json.enc",
-                &manifest_bytes,
-                "application/octet-stream",
-            )?;
-        } else if manifest_path.exists() {
-            // The cloud copy maps every file to its opaque cloud name.
+            ("manifest.json.enc", bytes, "application/octet-stream")
+        } else {
             let raw = std::fs::read(&manifest_path)
                 .map_err(|e| format!("Failed to read manifest {:?}: {}", manifest_path, e))?;
             let mut manifest: crate::models::BackupManifest = serde_json::from_slice(&raw)
@@ -1284,18 +1364,26 @@ impl CloudProvider for GoogleDriveProvider {
                 // The local absolute path is not needed in the cloud copy.
                 f.absolute_path = String::new();
             }
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            let bytes = serde_json::to_vec_pretty(&manifest)
                 .map_err(|e| format!("Failed to serialize manifest: {}", e))?;
-            let _ = Self::upload_file_multipart(
-                &access_token,
-                &snapshot_folder_id,
-                "manifest.json",
-                &manifest_bytes,
-                "application/json",
-            )?;
+            ("manifest.json", bytes, "application/json")
+        };
+
+        let new_manifest_id = Self::upload_file_multipart(
+            &access_token,
+            &snapshot_folder_id,
+            manifest_name,
+            &manifest_bytes,
+            mime,
+        )?;
+        // Remove older manifest copies from previous syncs so restores see exactly one.
+        for (id, name) in &existing {
+            if (name == "manifest.json" || name == "manifest.json.enc") && id != &new_manifest_id {
+                let _ = Self::delete_file(&access_token, id);
+            }
         }
 
-        // 6. Mark snapshot as cloud synced in SQLite
+        // 5. Mark snapshot as cloud synced in SQLite
         crate::db::mark_snapshot_synced(conn, snapshot_id)?;
 
         Ok(super::UploadSummary {
