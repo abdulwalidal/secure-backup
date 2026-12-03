@@ -42,7 +42,7 @@ A lightweight desktop backup application built with Rust and Tauri 2. Secure Bac
 - **Client-Side Authenticated Encryption**: Files and manifests are encrypted locally using AES-256-GCM with unique 96-bit nonces. Encryption keys are derived using Argon2id with cryptographically random 128-bit salts.
 - **Privacy-Preserving Cloud Storage**: Encrypted snapshots are stored in cloud vaults using opaque UUID-based filenames (`<uuid>.enc`). Cloud-stored manifests (`manifest.json.enc`) are encrypted so directory structures and original file paths remain confidential.
 - **Cryptographic Tamper Detection**: Every file is fingerprinted with streaming SHA-256 digests prior to encryption. During restoration, integrity digests are checked against the decrypted contents, and AES-256-GCM GHASH tags ensure any corrupted or altered ciphertext is rejected.
-- **Google Drive Integration**: Connects via OAuth 2.0 PKCE using a local loopback listener. Files are uploaded directly to a dedicated `"Secure Backup Vault"` folder via Google Drive REST API v3 multipart uploads.
+- **Google Drive Integration**: Connects via OAuth 2.0 PKCE using a local loopback listener. Files are uploaded under opaque names to a dedicated `"Secure Backup Vault"` folder via the Google Drive REST API v3 (multipart for small files, chunked resumable uploads for large ones). The app only requests the `drive.file` scope, so it cannot see any other files in your Drive.
 - **Full Restoration & Catalog Reconstruction**: Restore entire snapshots or recover catalogs from cloud manifests onto fresh installs, complete with strict path-traversal prevention.
 - **High-Entropy Key Generator**: Includes a client-side CSPRNG-powered (`crypto.getRandomValues`) passphrase generator producing 32-character, 192-bit-entropy passphrases.
 - **Embedded Local Ledger**: Powered by an embedded SQLite database (`rusqlite`) for fast, zero-configuration local indexing of snapshots, file hashes, and synchronization states.
@@ -57,7 +57,7 @@ The following diagram illustrates the relationship between the desktop presentat
 ```mermaid
 graph TD
     subgraph UI ["Desktop Presentation Layer"]
-        A["Vanilla TypeScript / HTML / CSS"]
+        A["React + TypeScript (Vite, Tailwind CSS)"]
     end
 
     subgraph IPC ["Tauri 2 IPC Boundary"]
@@ -249,7 +249,8 @@ graph LR
 - **Local Data Permissions**: On Linux and macOS, application-owned Secure Backup directories are restricted to the current user (`700`) and files are restricted to the current user (`600`). Existing application data is hardened when accessed by the application. On Windows, POSIX permission modes do not apply, so Secure Backup leaves the existing Windows filesystem ACLs unchanged. These protections do not defend against users with root/administrator-level access.
 - **File Size Leakage**: AES-GCM preserves the approximate size of the underlying data (ciphertext length equals plaintext length plus tag and container headers). Traffic analysis or size analysis may reveal clues about stored file types.
 - **Local Token Storage**: Google Drive OAuth refresh tokens are stored in the local SQLite database (`~/.local/share/secure-backup/backup.db`). Restrict local machine access to protect these credentials.
-- **Unencrypted Backups Option**: The application supports taking local unencrypted backups if no passphrase is provided. These snapshots do not have metadata or content protection.
+- **Unencrypted Backups Option**: The application supports taking local unencrypted backups when encryption is turned off. These snapshots have no metadata or content protection, and their integrity hashes are only as trustworthy as the storage they sit on. They are never uploaded to Google Drive automatically; a manual upload asks for confirmation first.
+- **Downgrade Protection**: A snapshot that is known to be encrypted (from the local catalog or its ID format), or that is restored with a passphrase, is refused if its manifest has been replaced with a plaintext one.
 
 For full disclosure and threat modeling, refer to [SECURITY.md](SECURITY.md).
 
