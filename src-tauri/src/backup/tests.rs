@@ -805,3 +805,11 @@ fn test_unreadable_file_is_skipped_and_reported() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&res.target_directory);
 }
+
+#[test]
+fn test_cannot_back_up_the_vault_itself() {
+    let vault = crate::backup::get_backups_dir();
+    fs::create_dir_all(&vault).unwrap();
+    let res = create_local_backup(&vault, None);
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+}

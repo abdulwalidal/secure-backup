@@ -117,6 +117,24 @@ pub fn build_exclusion_filter(options: Option<&ScanOptions>) -> Result<Exclusion
     })
 }
 
+/// Application-owned directories that must never be backed up into themselves
+/// (the backup vault and the folder holding the SQLite catalog / OAuth tokens).
+fn app_owned_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let backups = get_backups_dir();
+    if let Ok(c) = backups.canonicalize() {
+        roots.push(c);
+    }
+    if let Ok(db) = crate::db::get_db_path() {
+        if let Some(parent) = db.parent() {
+            if let Ok(c) = parent.canonicalize() {
+                roots.push(c);
+            }
+        }
+    }
+    roots
+}
+
 /// Everything the scanner found: the files to back up and anything it had to leave out.
 pub struct ScanOutcome {
     pub files: Vec<FileMetadata>,
@@ -133,6 +151,15 @@ pub fn scan_entries<P: AsRef<Path>>(
 ) -> Result<ScanOutcome, String> {
     let source_path = source.as_ref();
     let filter = build_exclusion_filter(options)?;
+    let canonical_source = source_path
+        .canonicalize()
+        .map_err(|e| format!("Cannot access source directory {:?}: {}", source_path, e))?;
+    let owned_roots: Vec<PathBuf> = app_owned_roots()
+        .into_iter()
+        // Only relevant when the vault lives *inside* the source (e.g. backing up $HOME).
+        .filter(|root| root.starts_with(&canonical_source) && root != &canonical_source)
+        .collect();
+
     let mut files = Vec::new();
     let mut skipped = Vec::new();
 
@@ -147,6 +174,12 @@ pub fn scan_entries<P: AsRef<Path>>(
                 .path()
                 .strip_prefix(source_path)
                 .unwrap_or(entry.path());
+            if !owned_roots.is_empty() {
+                let abs = canonical_source.join(rel);
+                if owned_roots.iter().any(|root| abs.starts_with(root)) {
+                    return false;
+                }
+            }
             let name = entry.file_name().to_string_lossy();
             !filter.is_excluded(rel, &name, entry.file_type().is_dir())
         });
@@ -288,6 +321,18 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Passphrase cannot be blank. Enter a passphrase or turn encryption off.",
+            ));
+        }
+    }
+
+    if let Ok(canonical_source) = source_path.canonicalize() {
+        if app_owned_roots()
+            .iter()
+            .any(|root| canonical_source.starts_with(root))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot back up Secure Backup's own vault or data folder.",
             ));
         }
     }
