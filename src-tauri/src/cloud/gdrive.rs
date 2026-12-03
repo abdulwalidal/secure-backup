@@ -268,6 +268,16 @@ fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, S
         .map_err(|e| format!("HTTP client init failed: {}", e))
 }
 
+/// Opaque, deterministic Drive name for a file of an unencrypted snapshot.
+/// Unique per relative path, so same-named files in different folders never collide,
+/// and stable across re-syncs so partial uploads can resume.
+pub fn plaintext_cloud_name(relative_path: &str) -> String {
+    format!(
+        "{}.bin",
+        crate::hashing::hash_bytes(relative_path.replace('\\', "/").as_bytes())
+    )
+}
+
 /// Formats a failed HTTP response as "context (STATUS): body" so retry logic can read the code.
 fn http_error(context: &str, res: reqwest::blocking::Response) -> String {
     let code = res.status().as_u16();
@@ -1101,6 +1111,36 @@ impl GoogleDriveProvider {
     }
 }
 
+/// Returns true for a single, non-traversing path component (used for legacy stored names).
+fn is_safe_single_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// Joins a manifest relative path onto `base`, refusing absolute paths and `..` components.
+fn safe_join(base: &std::path::Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut out = base.to_path_buf();
+    let mut any = false;
+    for part in relative.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') || part.contains('\0') {
+            return None;
+        }
+        out.push(part);
+        any = true;
+    }
+    if relative.starts_with('/') || relative.starts_with('\\') || !any {
+        return None;
+    }
+    Some(out)
+}
+
 impl CloudProvider for GoogleDriveProvider {
     fn provider_type(&self) -> CloudProviderType {
         CloudProviderType::GoogleDrive
@@ -1162,27 +1202,36 @@ impl CloudProvider for GoogleDriveProvider {
 
         let data_dir = snapshot_dir.join("data");
 
+        let is_encrypted = snapshot_dir.join("manifest.json.enc").exists();
+        let mut cloud_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+
         for file in &file_records {
+            // Where the payload lives locally, and the unique opaque name it gets in Drive.
+            let (file_path, cloud_name) = if is_encrypted {
+                if !is_safe_single_component(&file.stored_filename) {
+                    continue;
+                }
+                (
+                    data_dir.join(&file.stored_filename),
+                    file.stored_filename.clone(),
+                )
+            } else {
+                match safe_join(&data_dir, &file.relative_path) {
+                    Some(p) => (p, plaintext_cloud_name(&file.relative_path)),
+                    None => continue,
+                }
+            };
+            cloud_names.insert(file.relative_path.clone(), cloud_name.clone());
+
             if file.cloud_synced {
                 files_uploaded += 1;
                 total_bytes_uploaded += file.size_bytes;
                 continue;
             }
-
-            let file_path = if data_dir.join(&file.stored_filename).exists() {
-                data_dir.join(&file.stored_filename)
-            } else if data_dir
-                .join(format!("{}.enc", file.relative_path))
-                .exists()
-            {
-                data_dir.join(format!("{}.enc", file.relative_path))
-            } else if data_dir.join(&file.relative_path).exists() {
-                data_dir.join(&file.relative_path)
-            } else if snapshot_dir.join(&file.relative_path).exists() {
-                snapshot_dir.join(&file.relative_path)
-            } else {
+            if !file_path.is_file() {
                 continue;
-            };
+            }
 
             let bytes = std::fs::read(&file_path)
                 .map_err(|e| format!("Failed to read file {:?}: {}", file_path, e))?;
@@ -1190,7 +1239,7 @@ impl CloudProvider for GoogleDriveProvider {
             let remote_id = Self::upload_file_multipart(
                 &access_token,
                 &snapshot_folder_id,
-                &file.stored_filename,
+                &cloud_name,
                 &bytes,
                 "application/octet-stream",
             )?;
@@ -1220,8 +1269,23 @@ impl CloudProvider for GoogleDriveProvider {
                 "application/octet-stream",
             )?;
         } else if manifest_path.exists() {
-            let manifest_bytes = std::fs::read(&manifest_path)
+            // The cloud copy maps every file to its opaque cloud name.
+            let raw = std::fs::read(&manifest_path)
                 .map_err(|e| format!("Failed to read manifest {:?}: {}", manifest_path, e))?;
+            let mut manifest: crate::models::BackupManifest = serde_json::from_slice(&raw)
+                .map_err(|e| format!("Failed to parse manifest: {}", e))?;
+            for f in &mut manifest.files {
+                f.stored_filename = Some(
+                    cloud_names
+                        .get(&f.relative_path)
+                        .cloned()
+                        .unwrap_or_else(|| plaintext_cloud_name(&f.relative_path)),
+                );
+                // The local absolute path is not needed in the cloud copy.
+                f.absolute_path = String::new();
+            }
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| format!("Failed to serialize manifest: {}", e))?;
             let _ = Self::upload_file_multipart(
                 &access_token,
                 &snapshot_folder_id,
@@ -1514,19 +1578,12 @@ impl CloudProvider for GoogleDriveProvider {
                                 Self::list_children(&access_token, &folder_id, None)
                             {
                                 for file in &manifest.files {
-                                    let stored_name = if manifest.is_encrypted {
-                                        let original_name =
-                                            std::path::Path::new(&file.relative_path)
-                                                .file_name()
-                                                .map(|s| s.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| "file".to_string());
-                                        format!("{}.enc", original_name)
-                                    } else {
-                                        std::path::Path::new(&file.relative_path)
-                                            .file_name()
-                                            .map(|s| s.to_string_lossy().to_string())
-                                            .unwrap_or_else(|| "file".to_string())
-                                    };
+                                    let legacy_name = std::path::Path::new(&file.relative_path)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    let stored_name =
+                                        file.stored_filename.clone().unwrap_or(legacy_name);
 
                                     if let Some((remote_id, _)) =
                                         remote_files.iter().find(|(_, name)| name == &stored_name)

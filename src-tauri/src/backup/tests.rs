@@ -833,3 +833,24 @@ fn test_encrypted_backup_uses_streaming_format_and_hashes_content() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&res.target_directory);
 }
+
+#[test]
+fn test_plaintext_catalog_keeps_unique_paths_for_same_named_files() {
+    let dir = fresh_dir("sb_qa_dup_names");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("README.md"), b"top").unwrap();
+    fs::write(dir.join("a").join("README.md"), b"a").unwrap();
+    fs::write(dir.join("b").join("README.md"), b"b").unwrap();
+    let res = create_local_backup(&dir, None).unwrap();
+    let conn = crate::db::get_connection().unwrap();
+    let mut stored: Vec<String> = crate::db::get_snapshot_files(&conn, &res.backup_id)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.stored_filename)
+        .collect();
+    stored.sort();
+    assert_eq!(stored, vec!["README.md", "a/README.md", "b/README.md"]);
+    let _ = crate::backup::delete_local_backup(&res.backup_id);
+    let _ = fs::remove_dir_all(&dir);
+}
