@@ -232,7 +232,15 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
 
       setBackupResult(res);
       setIsBackingUp(false);
-      success("Backup Complete", `Snapshot ${res.backup_id} created successfully.`);
+      const skippedCount = res.skipped?.length ?? 0;
+      if (skippedCount > 0) {
+        error(
+          "Backup completed with skipped files",
+          `${skippedCount} file(s) could not be read and were left out. See the list below.`
+        );
+      } else {
+        success("Backup Complete", `Snapshot ${res.backup_id} created successfully.`);
+      }
 
       // Auto-upload to Google Drive if enabled & connected
       if (autoSyncGoogleDrive && isGoogleDriveConnected) {
@@ -733,6 +741,26 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
               </span>
             </div>
           </div>
+
+          {/* Files that could not be read */}
+          {(backupResult.skipped?.length ?? 0) > 0 && (
+            <div className="p-4 bg-amber-950/30 border border-amber-500/40 rounded-xl space-y-2">
+              <h5 className="text-xs font-semibold text-amber-300 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4" />
+                {backupResult.skipped!.length} item(s) could not be read and are NOT in this backup
+              </h5>
+              <div className="max-h-40 overflow-y-auto space-y-1">
+                {backupResult.skipped!.map((s, i) => (
+                  <div key={i} className="text-[11px] font-mono text-zinc-300 flex justify-between gap-4">
+                    <span className="truncate">{s.path}</span>
+                    <span className="text-zinc-500 truncate shrink-0 max-w-[45%]" title={s.reason}>
+                      {s.reason}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Cloud Sync In-Progress Banner */}
           {isSyncingCloud && (

@@ -1,6 +1,6 @@
 use crate::encryption::{derive_key, encrypt_file, generate_salt};
 use crate::hashing::hash_file;
-use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions};
+use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions, SkippedEntry};
 use chrono::Utc;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::fs::{self, File};
@@ -117,23 +117,29 @@ pub fn build_exclusion_filter(options: Option<&ScanOptions>) -> Result<Exclusion
     })
 }
 
-/// Recursively scans a source directory with configurable exclusion options,
-/// pruning excluded subtrees immediately from recursion to eliminate redundant I/O and hashing.
-pub fn scan_directory_with_options<P: AsRef<Path>>(
+/// Everything the scanner found: the files to back up and anything it had to leave out.
+pub struct ScanOutcome {
+    pub files: Vec<FileMetadata>,
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// Walks `source`, applying exclusions. Unreadable entries are reported in `skipped`
+/// instead of aborting the whole scan. When `compute_hashes` is false, `sha256_hash` is left
+/// empty (the backup engine hashes while it writes, which also avoids a scan/write race).
+pub fn scan_entries<P: AsRef<Path>>(
     source: P,
     options: Option<&ScanOptions>,
-) -> io::Result<Vec<FileMetadata>> {
+    compute_hashes: bool,
+) -> Result<ScanOutcome, String> {
     let source_path = source.as_ref();
+    let filter = build_exclusion_filter(options)?;
     let mut files = Vec::new();
+    let mut skipped = Vec::new();
 
-    let filter = build_exclusion_filter(options)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-    for entry in WalkDir::new(source_path)
+    let walker = WalkDir::new(source_path)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            // Never exclude the root scan directory itself
             if entry.path() == source_path {
                 return true;
             }
@@ -143,39 +149,87 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
                 .unwrap_or(entry.path());
             let name = entry.file_name().to_string_lossy();
             !filter.is_excluded(rel, &name, entry.file_type().is_dir())
-        })
-        .filter_map(|e| e.ok())
-    {
-        if entry.file_type().is_file() {
-            let abs_path = entry.path().to_path_buf();
-            let rel_path = match abs_path.strip_prefix(source_path) {
-                Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => entry.file_name().to_string_lossy().to_string(),
-            };
+        });
 
-            let metadata = entry.metadata()?;
-            let size_bytes = metadata.len();
-            let modified_timestamp = metadata
-                .modified()
-                .unwrap_or_else(|_| SystemTime::now())
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let sha256_hash = hash_file(&abs_path)?;
-
-            files.push(FileMetadata {
-                relative_path: rel_path,
-                absolute_path: abs_path.to_string_lossy().to_string(),
-                size_bytes,
-                sha256_hash,
-                modified_timestamp,
-                stored_filename: None,
-            });
+    for entry in walker {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                let path = err
+                    .path()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                skipped.push(SkippedEntry {
+                    path,
+                    reason: err.to_string(),
+                });
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
         }
+
+        let abs_path = entry.path().to_path_buf();
+        let rel_path = match abs_path.strip_prefix(source_path) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => entry.file_name().to_string_lossy().to_string(),
+        };
+
+        let metadata = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                skipped.push(SkippedEntry {
+                    path: rel_path,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let modified_timestamp = metadata
+            .modified()
+            .unwrap_or_else(|_| SystemTime::now())
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let sha256_hash = if compute_hashes {
+            match hash_file(&abs_path) {
+                Ok(h) => h,
+                Err(e) => {
+                    skipped.push(SkippedEntry {
+                        path: rel_path,
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            String::new()
+        };
+
+        files.push(FileMetadata {
+            relative_path: rel_path,
+            absolute_path: abs_path.to_string_lossy().to_string(),
+            size_bytes: metadata.len(),
+            sha256_hash,
+            modified_timestamp,
+            stored_filename: None,
+        });
     }
 
-    Ok(files)
+    Ok(ScanOutcome { files, skipped })
+}
+
+/// Recursively scans a source directory with configurable exclusion options, hashing every
+/// file. Unreadable files are left out (see `scan_entries` for the skipped list).
+pub fn scan_directory_with_options<P: AsRef<Path>>(
+    source: P,
+    options: Option<&ScanOptions>,
+) -> io::Result<Vec<FileMetadata>> {
+    scan_entries(source, options, true)
+        .map(|o| o.files)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
 /// Recursively scans a source directory, computing file metadata and SHA-256 hashes.
@@ -243,10 +297,11 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "backup".to_string());
 
-    // 1. Scan and hash all files with scan options applied
-    let mut files = scan_directory_with_options(source_path, scan_options)?;
-    let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
-    let total_files = files.len();
+    // 1. Scan and hash all files with scan options applied; unreadable entries are skipped
+    let scan = scan_entries(source_path, scan_options, true)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut files = scan.files;
+    let mut skipped = scan.skipped;
 
     let is_encrypted = passphrase.is_some();
 
@@ -279,6 +334,20 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         fs::create_dir_all(&snapshot_data_dir)?;
         crate::security::protect_directory(&snapshot_dir)?;
         crate::security::protect_directory(&snapshot_data_dir)?;
+
+        // Files that became unreadable since the scan are reported, not fatal.
+        files.retain(|f| match File::open(&f.absolute_path) {
+            Ok(_) => true,
+            Err(e) => {
+                skipped.push(SkippedEntry {
+                    path: f.relative_path.clone(),
+                    reason: e.to_string(),
+                });
+                false
+            }
+        });
+        let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+        let total_files = files.len();
 
         let mut salt_hex = None;
         let mut encryption_algorithm = None;
@@ -383,6 +452,7 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         target_directory: snapshot_dir.to_string_lossy().to_string(),
         is_encrypted,
         elapsed_millis,
+        skipped,
     })
 }
 
