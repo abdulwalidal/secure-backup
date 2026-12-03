@@ -170,9 +170,11 @@ jobs:
           set -euo pipefail
           P="${APP_FILE_PREFIX}-${VER}-${PLATFORM}-${ARCH}"
           mkdir -p out
-          shopt -s nullglob globstar
-          for f in src-tauri/target/**/release/bundle/**/*; do
-            [ -f "$f" ] || continue
+          # find (not bash globstar) so this also works with macOS's bash 3.2.
+          find src-tauri/target -path '*/release/bundle/*' -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.msi' \
+               -o -name '*-setup.exe' -o -name '*.dmg' \) -print0 |
+          while IFS= read -r -d '' f; do
             case "$f" in
               *.deb)      cp "$f" "out/${P}.deb" ;;
               *.rpm)      cp "$f" "out/${P}.rpm" ;;
