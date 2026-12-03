@@ -51,7 +51,8 @@ This document details the system architecture, component boundaries, and securit
 ### Cryptographic Engine (`src-tauri/src/encryption/`)
 - **Key Derivation Function (KDF):** Argon2id (v0x13) with memory cost 19 MiB, 2 iterations, 1 lane, and a 16-byte cryptographically secure random salt generated via OS RNG (`getrandom`).
 - **Authenticated Cipher:** AES-256-GCM (NIST SP 800-38D). Uses unique 12-byte nonces per file and 16-byte GHASH authentication tags.
-- **Binary File Container Format:**
+- **File Payload Format (`SECBKP02`):** streaming, 1 MiB chunks using the STREAM construction with a per-file subkey. See the README "File Payload Format" section. The single-shot `SECBKP01` format below is used for encrypted manifests and is still accepted for older file payloads.
+- **Manifest / Legacy Container Format (`SECBKP01`):**
   ```text
   +------------------+---------------+---------------+--------------------+
   | Magic (8 Bytes)  | Salt (16 B)   | Nonce (12 B)  | Ciphertext + Tag   |

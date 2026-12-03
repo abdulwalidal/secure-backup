@@ -179,9 +179,27 @@ Secure Backup employs standard, authenticated cryptographic algorithms without p
 | **Digest** | SHA-256 | Pre-encryption file integrity | Streaming 64 KB memory-buffered hashing (`sha2`) |
 | **RNG** | OS CSPRNG | Salt, nonce, and key generation | Operating system entropy via `rand::rngs::OsRng` |
 
-#### Binary Container Format (`SECBKP01`)
+#### File Payload Format (`SECBKP02`, streaming)
 
-Encrypted files and encrypted manifests are packaged into a binary format:
+Backed-up files are encrypted in 1 MiB chunks, so memory use stays flat for files of any size:
+
+```text
++----------------------+-------------------+-------------------+---------------------+------------------+
+| Magic Header         | Argon2id Salt     | File Salt         | STREAM Nonce Prefix | Chunk Size       |
+| 8 Bytes ("SECBKP02") | 16 Bytes (OS RNG) | 16 Bytes (OS RNG) | 7 Bytes (OS RNG)    | 4 Bytes (u32 LE) |
++----------------------+-------------------+-------------------+---------------------+------------------+
+| Chunk 1: ciphertext + 16-byte tag | Chunk 2 | ... | Final chunk (flagged as last)                       |
++---------------------------------------------------------------------------------------------------------+
+```
+
+- Each file is encrypted under its own subkey, `SHA-256("SECBKP02 file key" || master key || file salt)`, so nonces can never repeat across files that share a snapshot key.
+- Chunks use the STREAM construction (`aead::stream`, 32-bit big-endian counter plus a last-chunk flag in the nonce). Reordering, dropping, duplicating or truncating chunks makes authentication fail.
+- The full header is authenticated as associated data on every chunk.
+- Plaintext is written to a temporary file and moved into place only after every chunk authenticates **and** the SHA-256 digest matches the manifest.
+
+#### Manifest / Legacy Container Format (`SECBKP01`)
+
+Encrypted manifests (and file payloads written by versions before SECBKP02, which can still be restored) use a single-shot format:
 
 ```text
 +----------------------+--------------------+--------------------+-------------------------------+

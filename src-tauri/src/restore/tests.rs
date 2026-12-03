@@ -1292,3 +1292,41 @@ fn test_encrypted_snapshot_id_shape_detection() {
         "20261203_101500_Docs_1a2b3c4d"
     ));
 }
+
+#[test]
+fn test_multi_chunk_encrypted_backup_roundtrip_and_passphrase_check() {
+    let src = qa_dir("sb_qa_multichunk_src");
+    let big: Vec<u8> = (0..(3 * 1024 * 1024 + 7))
+        .map(|i| (i * 31 % 256) as u8)
+        .collect();
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("nested").join("big.bin"), &big).unwrap();
+    fs::write(src.join("empty.txt"), b"").unwrap();
+    let backup = crate::backup::create_local_backup(&src, Some("chunky-pw")).unwrap();
+
+    let verify = verify_local_snapshot_passphrase(&backup.backup_id, "chunky-pw").unwrap();
+    assert!(verify.sha256_matched);
+    assert!(verify_local_snapshot_passphrase(&backup.backup_id, "nope").is_err());
+
+    let dest = qa_dir("sb_qa_multichunk_dest");
+    let opts = RestoreOptions {
+        destination_dir: &dest,
+        passphrase: Some("chunky-pw"),
+        conflict_policy: ConflictPolicy::Skip,
+    };
+    let res = restore_local_snapshot(&backup.backup_id, &opts).unwrap();
+    assert_eq!(res.files_restored, 2, "{:?}", res.items);
+    assert_eq!(fs::read(dest.join("nested").join("big.bin")).unwrap(), big);
+    assert_eq!(fs::read(dest.join("empty.txt")).unwrap(), b"");
+    // No temporary files are left behind.
+    let leftovers: Vec<_> = fs::read_dir(dest.join("nested"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("sbtmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    let _ = crate::backup::delete_local_backup(&backup.backup_id);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&dest);
+}

@@ -813,3 +813,23 @@ fn test_cannot_back_up_the_vault_itself() {
     let res = create_local_backup(&vault, None);
     assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn test_encrypted_backup_uses_streaming_format_and_hashes_content() {
+    let dir = fresh_dir("sb_qa_v2_format");
+    let content: Vec<u8> = (0..(2 * 1024 * 1024 + 123))
+        .map(|i| (i % 253) as u8)
+        .collect();
+    fs::write(dir.join("big.bin"), &content).unwrap();
+    let res = create_local_backup(&dir, Some("v2-pass")).unwrap();
+    let meta = &res.manifest.files[0];
+    assert_eq!(meta.sha256_hash, crate::hashing::hash_bytes(&content));
+    assert_eq!(meta.size_bytes, content.len() as u64);
+    let stored = std::path::Path::new(&res.target_directory)
+        .join("data")
+        .join(meta.stored_filename.as_ref().unwrap());
+    let bytes = fs::read(&stored).unwrap();
+    assert_eq!(&bytes[..8], crate::encryption::MAGIC_HEADER_V2);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&res.target_directory);
+}
