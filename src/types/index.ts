@@ -28,12 +28,19 @@ export interface BackupManifest {
   files: FileMetadata[];
 }
 
+export interface SkippedEntry {
+  path: string;
+  reason: string;
+}
+
 export interface BackupResult {
   backup_id: string;
   manifest: BackupManifest;
   target_directory: string;
   is_encrypted: boolean;
   elapsed_millis: number;
+  /** Files or folders that could not be read and were left out of the snapshot. */
+  skipped?: SkippedEntry[];
 }
 
 export interface CommandResult<T> {

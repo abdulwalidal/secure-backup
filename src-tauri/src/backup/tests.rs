@@ -780,3 +780,28 @@ fn test_invalid_glob_is_reported() {
     let err = build_exclusion_filter(Some(&options)).err().unwrap();
     assert!(err.contains("Invalid exclusion pattern"));
 }
+
+#[cfg(unix)]
+#[test]
+fn test_unreadable_file_is_skipped_and_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("sb_qa_unreadable");
+    fs::write(dir.join("ok.txt"), b"ok").unwrap();
+    let locked = dir.join("locked.txt");
+    fs::write(&locked, b"no").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can read anything; the scenario only exists for normal users.
+    let readable_anyway = fs::File::open(&locked).is_ok();
+
+    let res = create_local_backup(&dir, Some("pw-unreadable"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    let res = res.unwrap();
+    if !readable_anyway {
+        assert_eq!(res.manifest.total_files, 1);
+        assert_eq!(res.manifest.files[0].relative_path, "ok.txt");
+        assert_eq!(res.skipped.len(), 1);
+        assert_eq!(res.skipped[0].path, "locked.txt");
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&res.target_directory);
+}
