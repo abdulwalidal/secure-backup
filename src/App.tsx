@@ -82,7 +82,6 @@ const MainApp: React.FC = () => {
           subtitle={titles[activeTab].subtitle}
           storageStats={storageStats}
           dbStats={dbStats}
-          onRefresh={loadGlobalStats}
         />
         <main className="flex-1 overflow-y-auto p-8 relative">
           <div className="max-w-6xl mx-auto h-full">

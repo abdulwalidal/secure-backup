@@ -24,7 +24,7 @@ The fix is to **publish the consent screen to Production**. Secure Backup only r
 3. Go to **APIs & Services → OAuth consent screen** (called **Google Auth Platform** in newer consoles):
    - User type: **External**.
    - Fill in the app name, a user support email and a developer contact email.
-   - Privacy policy URL: you can use the project's `docs/privacy.html` page once it is hosted.
+   - Privacy policy URL: `https://awstudios.dev/securebackup/privacy` (or your own hosted policy if you fork the app).
    - Scopes: add **only** `.../auth/drive.file`, `openid` and `.../auth/userinfo.email`. Adding a sensitive or restricted scope (for example the full `drive` scope) brings back the verification requirement.
 4. Go to **APIs & Services → Credentials → Create credentials → OAuth client ID**:
    - Application type: **Desktop app**. This matters: the app redirects to `http://127.0.0.1:<random port>`, and Google only allows that for Desktop app clients. A "Web application" client fails with `redirect_uri_mismatch`.

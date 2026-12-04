@@ -7,30 +7,18 @@ pub mod retry;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloudProviderType {
     GoogleDrive,
-    Mega,
-    ProtonDrive,
-    Filen,
-    S3,
 }
 
 impl CloudProviderType {
     pub fn as_str(&self) -> &'static str {
         match self {
             CloudProviderType::GoogleDrive => "google_drive",
-            CloudProviderType::Mega => "mega",
-            CloudProviderType::ProtonDrive => "proton_drive",
-            CloudProviderType::Filen => "filen",
-            CloudProviderType::S3 => "s3",
         }
     }
 
     pub fn display_name(&self) -> &'static str {
         match self {
             CloudProviderType::GoogleDrive => "Google Drive",
-            CloudProviderType::Mega => "Mega.nz",
-            CloudProviderType::ProtonDrive => "Proton Drive",
-            CloudProviderType::Filen => "Filen.io",
-            CloudProviderType::S3 => "Amazon S3 / Compatible",
         }
     }
 }
@@ -102,45 +90,7 @@ pub fn get_all_provider_statuses(conn: &Connection) -> Vec<CloudConnectionStatus
             storage_total_bytes: None,
         });
 
-    vec![
-        gdrive_status,
-        CloudConnectionStatus {
-            provider_type: CloudProviderType::Mega,
-            name: CloudProviderType::Mega.display_name().to_string(),
-            is_connected: false,
-            is_supported: false,
-            account_email: None,
-            storage_used_bytes: None,
-            storage_total_bytes: None,
-        },
-        CloudConnectionStatus {
-            provider_type: CloudProviderType::ProtonDrive,
-            name: CloudProviderType::ProtonDrive.display_name().to_string(),
-            is_connected: false,
-            is_supported: false,
-            account_email: None,
-            storage_used_bytes: None,
-            storage_total_bytes: None,
-        },
-        CloudConnectionStatus {
-            provider_type: CloudProviderType::Filen,
-            name: CloudProviderType::Filen.display_name().to_string(),
-            is_connected: false,
-            is_supported: false,
-            account_email: None,
-            storage_used_bytes: None,
-            storage_total_bytes: None,
-        },
-        CloudConnectionStatus {
-            provider_type: CloudProviderType::S3,
-            name: CloudProviderType::S3.display_name().to_string(),
-            is_connected: false,
-            is_supported: false,
-            account_email: None,
-            storage_used_bytes: None,
-            storage_total_bytes: None,
-        },
-    ]
+    vec![gdrive_status]
 }
 
 #[cfg(test)]
