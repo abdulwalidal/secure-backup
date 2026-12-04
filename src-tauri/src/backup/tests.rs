@@ -854,3 +854,35 @@ fn test_plaintext_catalog_keeps_unique_paths_for_same_named_files() {
     let _ = crate::backup::delete_local_backup(&res.backup_id);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_backup_reports_progress_for_every_file() {
+    use crate::models::BackupProgress;
+    use std::sync::Mutex;
+
+    let dir = fresh_dir("sb_progress_events");
+    fs::write(dir.join("a.txt"), b"aaaa").unwrap();
+    fs::write(dir.join("b.txt"), b"bb").unwrap();
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub").join("c.txt"), b"c").unwrap();
+
+    for passphrase in [None, Some("progress-pass")] {
+        let events: Mutex<Vec<BackupProgress>> = Mutex::new(Vec::new());
+        let res = crate::backup::create_local_backup_with_progress(&dir, passphrase, None, &|p| {
+            events.lock().unwrap().push(p)
+        })
+        .unwrap();
+        let events = events.into_inner().unwrap();
+
+        // First event announces the totals, then one event per file.
+        assert_eq!(events.len(), 4, "{:?}", events);
+        assert_eq!(events[0].files_done, 0);
+        let last = events.last().unwrap();
+        assert_eq!(last.files_total, 3);
+        assert_eq!(last.files_done, 3);
+        assert_eq!(last.bytes_total, 7);
+        assert_eq!(last.bytes_done, 7);
+        assert!(events.windows(2).all(|w| w[0].files_done < w[1].files_done));
+        crate::backup::delete_local_backup(&res.backup_id).unwrap();
+    }
+}
