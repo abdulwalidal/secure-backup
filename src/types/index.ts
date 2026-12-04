@@ -49,17 +49,6 @@ export interface CommandResult<T> {
   error?: string;
 }
 
-export interface PassphraseVerificationResult {
-  success: boolean;
-  snapshot_id: string;
-  source_name: string;
-  total_files: number;
-  total_size_bytes: number;
-  verified_file?: string;
-  sha256_matched: boolean;
-  message: string;
-}
-
 export interface StorageStats {
   backup_path: string;
   free_space_bytes: number;

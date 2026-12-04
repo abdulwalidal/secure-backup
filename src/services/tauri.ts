@@ -8,7 +8,6 @@ import type {
   CloudConnectionStatus,
   RemoteSnapshotSummary,
   RestoreResult,
-  PassphraseVerificationResult,
   DatabaseSnapshot,
   DatabaseSnapshotFile,
   DatabaseStats,
@@ -126,19 +125,6 @@ export const tauriApi = {
   },
 
   // Restore operations
-  async verifySnapshotPassphrase(
-    snapshotId: string,
-    passphrase?: string
-  ): Promise<PassphraseVerificationResult> {
-    return invokeCommand<PassphraseVerificationResult>(
-      "verify_snapshot_passphrase",
-      {
-        snapshotId,
-        passphrase: passphrase || "",
-      }
-    );
-  },
-
   async restoreSnapshot(options: RestoreOptions): Promise<RestoreResult> {
     return invokeCommand<RestoreResult>("restore_snapshot", {
       snapshotId: options.snapshot_id,
