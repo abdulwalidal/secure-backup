@@ -40,6 +40,15 @@ pub struct BackupResult {
     pub skipped: Vec<SkippedEntry>,
 }
 
+/// Progress of a running backup, reported after every file.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupProgress {
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SkippedEntry {
     pub path: String,

@@ -1,5 +1,5 @@
 use crate::backup::{
-    build_exclusion_filter, create_local_backup_with_options, get_backups_size, list_local_backups,
+    build_exclusion_filter, create_local_backup_with_progress, get_backups_size, list_local_backups,
 };
 use crate::models::{
     BackupManifest, BackupResult, CommandResult, FolderInfo, ScanOptions, StorageStats,
@@ -90,6 +90,7 @@ pub async fn inspect_folder(
 
 #[tauri::command]
 pub async fn start_local_backup(
+    app: tauri::AppHandle,
     source_path: String,
     passphrase: Option<String>,
     exclude_common: Option<bool>,
@@ -101,7 +102,19 @@ pub async fn start_local_backup(
             exclude_common: exclude_common.unwrap_or(true),
             custom_exclusions: custom_exclusions.unwrap_or_default(),
         };
-        create_local_backup_with_options(&source_path, pass_ref, Some(&scan_opts))
+        // Emit at most ~10 progress events per second, plus the final one, so very
+        // large folders don't flood the UI.
+        let last_emit = std::sync::Mutex::new(None::<std::time::Instant>);
+        let report = |p: crate::models::BackupProgress| {
+            use tauri::Emitter;
+            let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(100));
+            if due || p.files_done == p.files_total {
+                *last = Some(std::time::Instant::now());
+                let _ = app.emit("backup-progress", p);
+            }
+        };
+        create_local_backup_with_progress(&source_path, pass_ref, Some(&scan_opts), &report)
     });
 
     match join_handle.await {

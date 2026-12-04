@@ -1,6 +1,8 @@
 use crate::encryption::{derive_key, encrypt_stream_v2, generate_salt, DEFAULT_CHUNK_SIZE};
 use crate::hashing::hash_file;
-use crate::models::{BackupManifest, BackupResult, FileMetadata, ScanOptions, SkippedEntry};
+use crate::models::{
+    BackupManifest, BackupProgress, BackupResult, FileMetadata, ScanOptions, SkippedEntry,
+};
 use chrono::Utc;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
@@ -326,6 +328,17 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
     passphrase: Option<&str>,
     scan_options: Option<&ScanOptions>,
 ) -> io::Result<BackupResult> {
+    create_local_backup_with_progress(source, passphrase, scan_options, &|_| {})
+}
+
+/// Like [`create_local_backup_with_options`], calling `progress` after every file
+/// (read or skipped) so the UI can show how far the backup has got.
+pub fn create_local_backup_with_progress<P: AsRef<Path>>(
+    source: P,
+    passphrase: Option<&str>,
+    scan_options: Option<&ScanOptions>,
+    progress: &dyn Fn(BackupProgress),
+) -> io::Result<BackupResult> {
     let start_time = Instant::now();
     let source_path = source.as_ref();
 
@@ -367,8 +380,7 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
     // 1. Scan (hashing happens while writing, below)
     let scan = scan_entries(source_path, scan_options, false)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut files = scan.files;
-    let mut skipped = scan.skipped;
+    let mut scan = scan;
 
     // 2. Prepare a fresh, uniquely named snapshot folder
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
@@ -398,8 +410,8 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         source_path,
         source_name,
         passphrase,
-        &mut files,
-        &mut skipped,
+        &mut scan,
+        progress,
     );
 
     let manifest = match result {
@@ -416,7 +428,7 @@ pub fn create_local_backup_with_options<P: AsRef<Path>>(
         target_directory: snapshot_dir.to_string_lossy().to_string(),
         is_encrypted,
         elapsed_millis: start_time.elapsed().as_millis(),
-        skipped,
+        skipped: scan.skipped,
     })
 }
 
@@ -428,10 +440,23 @@ fn write_snapshot(
     source_path: &Path,
     source_name: String,
     passphrase: Option<&str>,
-    files: &mut Vec<FileMetadata>,
-    skipped: &mut Vec<SkippedEntry>,
+    scan: &mut ScanOutcome,
+    progress: &dyn Fn(BackupProgress),
 ) -> io::Result<BackupManifest> {
+    let ScanOutcome { files, skipped } = scan;
     let is_encrypted = passphrase.is_some();
+    let mut state = BackupProgress {
+        files_done: 0,
+        files_total: files.len(),
+        bytes_done: 0,
+        bytes_total: files.iter().map(|f| f.size_bytes).sum(),
+    };
+    progress(state);
+    let mut advance = |bytes: u64| {
+        state.files_done += 1;
+        state.bytes_done += bytes;
+        progress(state);
+    };
     let snapshot_data_dir = snapshot_dir.join("data");
     fs::create_dir_all(&snapshot_data_dir)?;
     crate::security::protect_directory(snapshot_dir)?;
@@ -459,6 +484,7 @@ fn write_snapshot(
                             path: file_meta.relative_path.clone(),
                             reason: e.to_string(),
                         });
+                        advance(file_meta.size_bytes);
                         continue;
                     }
                 };
@@ -474,6 +500,7 @@ fn write_snapshot(
                 file_meta.stored_filename = Some(stored_name);
                 file_meta.sha256_hash = digest.sha256_hex;
                 file_meta.size_bytes = digest.plaintext_len;
+                advance(file_meta.size_bytes);
                 kept.push(file_meta);
             }
             Ok(())
@@ -494,12 +521,14 @@ fn write_snapshot(
                     path: file_meta.relative_path.clone(),
                     reason: e.to_string(),
                 });
+                advance(file_meta.size_bytes);
                 continue;
             }
             let (hash, len) = copy_and_hash(Path::new(&file_meta.absolute_path), &dest_path)?;
             crate::security::protect_file(&dest_path)?;
             file_meta.sha256_hash = hash;
             file_meta.size_bytes = len;
+            advance(len);
             kept.push(file_meta);
         }
     }

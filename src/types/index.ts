@@ -177,3 +177,11 @@ export interface GoogleDriveConfig {
   custom_client_id?: string | null;
   has_custom_secret: boolean;
 }
+
+/** Emitted as the "backup-progress" event while a backup runs. */
+export interface BackupProgress {
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+}
