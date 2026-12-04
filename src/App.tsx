@@ -57,20 +57,20 @@ const MainApp: React.FC = () => {
 
   const titles: Record<NavTab, { title: string; subtitle: string }> = {
     dashboard: {
-      title: "Dashboard",
-      subtitle: "Client-side encrypted backups for your personal files & projects.",
+      title: "Back up",
+      subtitle: "Encrypt a folder and keep a copy on this computer and in Google Drive.",
     },
     backups: {
-      title: "Backup History",
-      subtitle: "Inspect, manage, and verify previous snapshots and storage manifests.",
+      title: "Backups",
+      subtitle: "Every backup you've made: view files, upload to Drive, restore or delete.",
     },
     restore: {
-      title: "Restore Files",
-      subtitle: "Recover encrypted snapshots back to your local filesystem with collision safety.",
+      title: "Restore",
+      subtitle: "Get your files back from any backup, on this computer or in Google Drive.",
     },
     settings: {
-      title: "Settings & Cloud Sync",
-      subtitle: "Manage cloud providers, storage quotas, and disaster recovery tools.",
+      title: "Settings",
+      subtitle: "Google Drive connection and where backups are saved.",
     },
   };
 
