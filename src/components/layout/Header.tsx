@@ -1,5 +1,6 @@
 import React from "react";
-import { HardDrive, Database } from "lucide-react";
+import { HardDrive, Database, Cloud, CloudOff } from "lucide-react";
+import { useGoogleDrive } from "../common/GoogleDrive";
 import type { StorageStats, DatabaseStats } from "../../types";
 import { formatBytes } from "../../services/tauri";
 
@@ -8,6 +9,7 @@ interface HeaderProps {
   subtitle: string;
   storageStats?: StorageStats | null;
   dbStats?: DatabaseStats | null;
+  onOpenSettings?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -15,7 +17,9 @@ export const Header: React.FC<HeaderProps> = ({
   subtitle,
   storageStats,
   dbStats,
+  onOpenSettings,
 }) => {
+  const drive = useGoogleDrive();
   return (
     <header className="h-18 px-8 border-b border-zinc-800 bg-zinc-950 flex items-center justify-between shrink-0 select-none">
       <div>
@@ -48,6 +52,27 @@ export const Header: React.FC<HeaderProps> = ({
               {formatBytes(storageStats.free_space_bytes)}
             </span>
           </div>
+        )}
+        {drive.loaded && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title={drive.connected ? "Google Drive is connected" : "Connect Google Drive in Settings"}
+            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs border cursor-pointer transition-colors ${
+              drive.connected
+                ? "bg-zinc-900/80 border-zinc-800/80 text-zinc-300 hover:border-zinc-700"
+                : "bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/15"
+            }`}
+          >
+            {drive.connected ? (
+              <Cloud className="w-3.5 h-3.5 text-indigo-400" />
+            ) : (
+              <CloudOff className="w-3.5 h-3.5" />
+            )}
+            <span className="max-w-[180px] truncate">
+              {drive.connected ? drive.email || "Google Drive" : "Google Drive not connected"}
+            </span>
+          </button>
         )}
       </div>
     </header>

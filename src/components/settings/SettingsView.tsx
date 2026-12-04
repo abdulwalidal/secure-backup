@@ -3,30 +3,25 @@ import {
   HardDrive,
   Cloud,
   RefreshCw,
-  ExternalLink,
   Unplug,
   DownloadCloud,
   KeyRound,
   ChevronDown,
 } from "lucide-react";
 import { tauriApi, formatBytes } from "../../services/tauri";
-import type {
-  StorageStats,
-  CloudConnectionStatus,
-  GoogleDriveConfig,
-} from "../../types";
+import type { StorageStats, GoogleDriveConfig } from "../../types";
 import { useToast } from "../common/Toast";
+import { useGoogleDrive, ConnectGoogleDriveButton } from "../common/GoogleDrive";
 
 export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
   onSettingsUpdated,
 }) => {
-  const { success, error, info } = useToast();
+  const { success, error } = useToast();
+  const drive = useGoogleDrive();
 
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
-  const [providers, setProviders] = useState<CloudConnectionStatus[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isRebuilding, setIsRebuilding] = useState(false);
-  const [isConnecting, setIsConnecting] = useState(false);
 
   // Google OAuth client configuration (built-in vs. bring-your-own)
   const [gdriveConfig, setGdriveConfig] = useState<GoogleDriveConfig | null>(null);
@@ -38,14 +33,12 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
   const loadData = async () => {
     setIsLoading(true);
     try {
-      const [storage, cloudProviders, config] = await Promise.all([
+      const [storage, config] = await Promise.all([
         tauriApi.getStorageStats().catch(() => null),
-        tauriApi.getCloudProviders().catch(() => []),
         tauriApi.getGoogleDriveConfig().catch(() => null),
       ]);
 
       if (storage) setStorageStats(storage);
-      setProviders(cloudProviders || []);
       if (config) {
         setGdriveConfig(config);
         setCustomClientId(config.custom_client_id || "");
@@ -62,34 +55,6 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
     loadData();
   }, []);
 
-  const handleConnectGoogleDrive = async () => {
-    if (gdriveConfig?.source === "missing") {
-      setShowAdvanced(true);
-      error(
-        "Google Drive not configured",
-        "This build has no Google OAuth client. Add your own under Advanced below."
-      );
-      return;
-    }
-    setIsConnecting(true);
-    try {
-      info(
-        "Waiting for Google sign-in",
-        "Finish signing in in your browser (you have 5 minutes)."
-      );
-      const status = await tauriApi.connectGoogleDrive();
-      if (status && status.is_connected) {
-        success("Connected", `Connected to Google Drive (${status.account_email || "Active"}).`);
-      }
-      await loadData();
-      if (onSettingsUpdated) onSettingsUpdated();
-    } catch (e: unknown) {
-      error("Google Drive connection failed", String(e));
-    } finally {
-      setIsConnecting(false);
-    }
-  };
-
   const handleSaveCredentials = async (revert = false) => {
     setIsSavingCreds(true);
     try {
@@ -105,6 +70,7 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
         "Reconnect Google Drive to sign in with the new client."
       );
       await loadData();
+      await drive.refresh();
       if (onSettingsUpdated) onSettingsUpdated();
     } catch (e: unknown) {
       error("Could not save OAuth client", String(e));
@@ -114,32 +80,24 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
   };
 
   const credentialSourceLabel: Record<GoogleDriveConfig["source"], string> = {
-    builtin: "Using the app's built-in Google OAuth client.",
+    builtin: "Use your own Google OAuth client instead of the built-in one.",
     custom: "Using your own Google OAuth client.",
     missing:
       "No Google OAuth client is configured in this build. Add your own below to use Google Drive.",
   };
 
-  const handleDisconnect = async (provider: string) => {
-    try {
-      await tauriApi.disconnectCloudProvider(provider);
-      success("Disconnected", `${provider} integration removed.`);
-      await loadData();
-      if (onSettingsUpdated) onSettingsUpdated();
-    } catch (e: unknown) {
-      error("Failed to disconnect", String(e));
-    }
-  };
-
-  const handleRebuildCatalog = async (provider: string) => {
+  const handleFindDriveBackups = async () => {
     setIsRebuilding(true);
     try {
-      const count = await tauriApi.rebuildDatabaseFromCloud(provider);
-      success("Disaster Recovery Complete", `Discovered and indexed ${count} cloud snapshots.`);
+      const count = await tauriApi.rebuildDatabaseFromCloud("google_drive");
+      success(
+        "Backups found on Google Drive",
+        count === 1 ? "1 backup was added to your list." : `${count} backups were added to your list.`
+      );
       await loadData();
       if (onSettingsUpdated) onSettingsUpdated();
     } catch (e: unknown) {
-      error("Catalog rebuild failed", String(e));
+      error("Couldn't read your backups from Google Drive", String(e));
     } finally {
       setIsRebuilding(false);
     }
@@ -204,94 +162,65 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
         )}
       </div>
 
-      {/* Cloud Integration Provider Cards */}
+      {/* Google Drive */}
       <div className="p-6 bg-zinc-900 border border-zinc-800 rounded-2xl shadow-xl space-y-4">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-indigo-500/10 text-indigo-400 flex items-center justify-center border border-indigo-500/20">
-            <Cloud className="w-5 h-5" />
-          </div>
-          <div>
-            <h3 className="text-sm font-semibold text-zinc-100">
-              Cloud Storage Providers
-            </h3>
-            <p className="text-xs text-zinc-400">
-              Off-site copies of your snapshots (encrypted snapshots stay encrypted)
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-          {Array.isArray(providers) && providers.map((p) => (
-            <div
-              key={p.provider_type}
-              className="p-5 bg-zinc-950/70 border border-zinc-800 rounded-xl flex flex-col justify-between gap-4"
-            >
-              <div className="flex items-start justify-between">
-                <div>
-                  <h4 className="text-sm font-semibold text-zinc-200">{p.name}</h4>
-                  <div className="flex items-center gap-1.5 mt-1">
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        p.is_connected ? "bg-emerald-400" : "bg-zinc-600"
-                      }`}
-                    />
-                    <span className="text-xs text-zinc-400">
-                      {p.is_connected
-                        ? p.account_email || "Connected"
-                        : "Not Connected"}
-                    </span>
-                  </div>
-                </div>
-
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
-                    p.is_supported
-                      ? "bg-blue-950 text-blue-400 border-blue-800"
-                      : "bg-zinc-800 text-zinc-500 border-zinc-700"
-                  }`}
-                >
-                  {p.is_supported ? "Active" : "Coming Soon"}
-                </span>
-              </div>
-
-              {p.is_supported && (
-                <div className="flex items-center justify-between pt-2 border-t border-zinc-800/60">
-                  {p.is_connected ? (
-                    <button
-                      onClick={() => handleDisconnect(p.provider_type)}
-                      className="flex items-center gap-1.5 text-xs text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
-                    >
-                      <Unplug className="w-3.5 h-3.5" />
-                      <span>Disconnect</span>
-                    </button>
-                  ) : (
-                    <button
-                      onClick={handleConnectGoogleDrive}
-                      disabled={isConnecting}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white rounded-lg text-xs font-semibold shadow-md shadow-blue-500/20 cursor-pointer"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>
-                        {isConnecting ? "Waiting for browser..." : "Authenticate Google Drive"}
-                      </span>
-                    </button>
-                  )}
-
-                  {p.is_connected && (
-                    <button
-                      onClick={() => handleRebuildCatalog(p.provider_type)}
-                      disabled={isRebuilding}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium cursor-pointer"
-                    >
-                      <DownloadCloud className="w-3.5 h-3.5" />
-                      <span>{isRebuilding ? "Rebuilding..." : "Rebuild Catalog"}</span>
-                    </button>
-                  )}
-                </div>
-              )}
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-indigo-500/10 text-indigo-400 flex items-center justify-center border border-indigo-500/20">
+              <Cloud className="w-5 h-5" />
             </div>
-          ))}
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-100">Google Drive</h3>
+              <p className="text-xs text-zinc-400 flex items-center gap-1.5">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    drive.connected ? "bg-emerald-400" : "bg-zinc-600"
+                  }`}
+                />
+                {drive.connected
+                  ? `Connected as ${drive.email || "your Google account"}`
+                  : "Not connected"}
+              </p>
+            </div>
+          </div>
+          {drive.connected ? (
+            <button
+              type="button"
+              onClick={() => drive.disconnect()}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-lg font-medium cursor-pointer"
+            >
+              <Unplug className="w-3.5 h-3.5" />
+              <span>Disconnect</span>
+            </button>
+          ) : (
+            <ConnectGoogleDriveButton />
+          )}
         </div>
+
+        <p className="text-xs text-zinc-400 leading-relaxed">
+          Encrypted backups are uploaded to a <span className="text-zinc-300">Secure Backup Vault</span>{" "}
+          folder in your Drive. The app can only see files it created there.
+        </p>
+
+        {drive.connected && (
+          <div className="flex items-center justify-between gap-4 p-4 bg-zinc-950/60 rounded-xl border border-zinc-800/80">
+            <div>
+              <div className="text-xs font-medium text-zinc-200">Find my backups on Google Drive</div>
+              <div className="text-[11px] text-zinc-500 mt-0.5">
+                Use this on a new computer or after reinstalling, to list the backups stored in your Drive.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleFindDriveBackups}
+              disabled={isRebuilding}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              <DownloadCloud className="w-3.5 h-3.5" />
+              <span>{isRebuilding ? "Searching…" : "Find backups"}</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Google OAuth client (advanced) */}
@@ -307,7 +236,7 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">
-                Advanced: Google OAuth Client
+                Advanced (for developers)
               </h3>
               <p
                 className={`text-xs ${
