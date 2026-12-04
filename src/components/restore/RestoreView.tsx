@@ -103,7 +103,21 @@ export const RestoreView: React.FC<RestoreViewProps> = ({ initialSnapshotId, onR
   useEffect(() => {
     tauriApi
       .getBackupHistory()
-      .then((data) => setSnapshots(Array.isArray(data) ? data : []))
+      // Merge, don't replace: the Google Drive check may have finished first.
+      .then((data) => {
+        const local = Array.isArray(data) ? data : [];
+        setSnapshots((current) => {
+          const localIds = new Set(local.map((s) => s.id));
+          const driveOnly = current.filter((s) => !localIds.has(s.id));
+          const merged = local.map((s) => {
+            const fromDrive = current.find((c) => c.id === s.id);
+            return fromDrive?.cloud_synced ? { ...s, cloud_synced: true } : s;
+          });
+          return [...merged, ...driveOnly].sort((a, b) =>
+            String(b.created_at).localeCompare(String(a.created_at))
+          );
+        });
+      })
       .catch((e: unknown) => error("Couldn't load your backups", String(e)))
       .finally(() => setIsLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -113,10 +127,12 @@ export const RestoreView: React.FC<RestoreViewProps> = ({ initialSnapshotId, onR
     if (drive.connected) checkDrive(false);
   }, [drive.connected, checkDrive]);
 
-  // Default selection: the requested backup, otherwise the newest one.
+  // Default selection: the requested backup, otherwise the newest one. Wait for the
+  // local list before picking, so the choice doesn't jump once it arrives.
   useEffect(() => {
-    if (!selectedId && snapshots.length > 0) setSelectedId(snapshots[0].id);
-  }, [snapshots, selectedId]);
+    if (isLoading || snapshots.length === 0) return;
+    if (!selectedId || !snapshots.some((s) => s.id === selectedId)) setSelectedId(snapshots[0].id);
+  }, [snapshots, selectedId, isLoading]);
 
   const selected = snapshots.find((s) => s.id === selectedId);
   const onThisComputer = !!selected && selected.status !== "cloud_only";
