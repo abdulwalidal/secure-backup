@@ -114,10 +114,10 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">
-                Local Storage Allocation
+                Where backups are saved
               </h3>
               <p className="text-xs text-zinc-400">
-                Disk usage for local encrypted vaults and SQLite indexes
+                Backups are kept in this folder on this computer
               </p>
             </div>
           </div>
@@ -134,7 +134,7 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
         {storageStats && (
           <div className="space-y-3 pt-2">
             <div className="flex items-center justify-between text-xs text-zinc-400">
-              <span>Encrypted Vault Directory</span>
+              <span>Folder</span>
               <span className="font-mono text-zinc-300 truncate max-w-sm">
                 {storageStats.backup_path}
               </span>
@@ -143,7 +143,7 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
             <div className="grid grid-cols-2 gap-4 p-4 bg-zinc-950/60 rounded-xl border border-zinc-800/80">
               <div>
                 <span className="text-[11px] text-zinc-500 block uppercase font-medium">
-                  Used by Backups
+                  Used by backups
                 </span>
                 <span className="font-mono text-zinc-200 font-semibold text-sm mt-0.5 block">
                   {formatBytes(storageStats.used_space_bytes)}
@@ -151,7 +151,7 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
               </div>
               <div>
                 <span className="text-[11px] text-zinc-500 block uppercase font-medium">
-                  Available Disk Capacity
+                  Free space on this disk
                 </span>
                 <span className="font-mono text-emerald-400 font-semibold text-sm mt-0.5 block">
                   {formatBytes(storageStats.free_space_bytes)}
