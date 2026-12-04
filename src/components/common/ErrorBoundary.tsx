@@ -43,11 +43,11 @@ export class ErrorBoundary extends Component<Props, State> {
 
           <div>
             <h3 className="text-base font-semibold text-zinc-100">
-              {this.props.fallbackTitle || "Unable to display this view"}
+              {this.props.fallbackTitle || "This screen couldn't be shown"}
             </h3>
             <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
               {this.state.error?.message ||
-                "An unexpected runtime error occurred while rendering this component."}
+                "Something went wrong on this screen. Your backups are not affected."}
             </p>
           </div>
 
@@ -56,7 +56,7 @@ export class ErrorBoundary extends Component<Props, State> {
             className="flex items-center gap-2 px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold rounded-xl border border-zinc-700 shadow-sm transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reload View</span>
+            <span>Try again</span>
           </button>
         </div>
       );

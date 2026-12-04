@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { LayoutDashboard, History, RotateCcw, Settings, ShieldCheck } from "lucide-react";
+import { FolderUp, History, RotateCcw, Settings, ShieldCheck } from "lucide-react";
 
 export type NavTab = "dashboard" | "backups" | "restore" | "settings";
 
@@ -24,12 +24,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const navItems: { id: NavTab; label: string; icon: React.ReactNode }[] = [
     {
       id: "dashboard",
-      label: "Dashboard",
-      icon: <LayoutDashboard className="w-4 h-4" />,
+      label: "Back up",
+      icon: <FolderUp className="w-4 h-4" />,
     },
     {
       id: "backups",
-      label: "Backup History",
+      label: "Backups",
       icon: <History className="w-4 h-4" />,
     },
     {
@@ -97,7 +97,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             }`}
           />
           <span className="text-zinc-300 font-medium text-[11px]">
-            Client-side encryption on
+            Encrypted on this device
           </span>
         </div>
         <div className="flex items-center justify-between text-[10px] text-zinc-400">
