@@ -3,6 +3,7 @@ import { Sidebar, type NavTab } from "./components/layout/Sidebar";
 import { Header } from "./components/layout/Header";
 import { ToastProvider } from "./components/common/Toast";
 import { ErrorBoundary } from "./components/common/ErrorBoundary";
+import { GoogleDriveProvider } from "./components/common/GoogleDrive";
 import { DashboardView } from "./components/dashboard/DashboardView";
 import { BackupHistoryView } from "./components/backups/BackupHistoryView";
 import { RestoreView } from "./components/restore/RestoreView";
@@ -74,6 +75,7 @@ const MainApp: React.FC = () => {
   };
 
   return (
+    <GoogleDriveProvider onChange={loadGlobalStats}>
     <div className="flex h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden font-sans">
       <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
@@ -82,6 +84,7 @@ const MainApp: React.FC = () => {
           subtitle={titles[activeTab].subtitle}
           storageStats={storageStats}
           dbStats={dbStats}
+          onOpenSettings={() => setActiveTab("settings")}
         />
         <main className="flex-1 overflow-y-auto p-8 relative">
           <div className="max-w-6xl mx-auto h-full">
@@ -108,6 +111,7 @@ const MainApp: React.FC = () => {
         </main>
       </div>
     </div>
+    </GoogleDriveProvider>
   );
 };
 
