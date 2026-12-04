@@ -1,123 +1,118 @@
 import React, { useState, useEffect } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Folder,
   FolderOpen,
   Lock,
   Eye,
   EyeOff,
-  Play,
   CheckCircle2,
   AlertCircle,
-  Shield,
+  AlertTriangle,
   Layers,
   Sparkles,
   ExternalLink,
-  Copy,
-  Check,
   Cloud,
   Loader2,
+  ChevronDown,
+  X,
+  Plus,
+  ShieldCheck,
 } from "lucide-react";
 import { tauriApi, formatBytes } from "../../services/tauri";
-import type { FolderInfo, BackupResult, UploadSummary } from "../../types";
+import type { FolderInfo, BackupResult, UploadSummary, BackupProgress } from "../../types";
 import { useToast } from "../common/Toast";
 import { useGoogleDrive, ConnectGoogleDriveButton } from "../common/GoogleDrive";
 
-const PRESET_EXCLUSIONS = [
-  "node_modules",
+/** Skipped by default: the same folders and files the backup engine treats as junk. */
+const DEFAULT_SKIPPED = [
   ".git",
+  "node_modules",
   "target",
-  "dist",
-  "build",
+  ".cache",
+  ".venv",
+  "__pycache__",
   ".DS_Store",
-  "*.tmp",
-  "*.log",
+  "Thumbs.db",
 ];
+
+/** One-click additions for common build output and temporary files. */
+const SUGGESTED_SKIPS = ["dist", "build", "*.tmp", "*.log"];
+
+const passwordStrength = (pw: string) => {
+  if (!pw) return { score: 0, label: "", color: "bg-zinc-700" };
+  let score = 0;
+  if (pw.length >= 8) score += 1;
+  if (pw.length >= 12) score += 1;
+  if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
+  if (/[0-9]/.test(pw)) score += 1;
+  if (/[^A-Za-z0-9]/.test(pw)) score += 1;
+  if (score <= 2) return { score: 1, label: "Weak", color: "bg-rose-500" };
+  if (score <= 4) return { score: 2, label: "Good", color: "bg-amber-500" };
+  return { score: 3, label: "Strong", color: "bg-emerald-500" };
+};
 
 export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   onBackupCompleted,
 }) => {
   const { success, error, info } = useToast();
+  const drive = useGoogleDrive();
 
-  // Folder selection state
-  const [selectedPath, setSelectedPath] = useState<string>("");
+  // Folder
+  const [selectedPath, setSelectedPath] = useState("");
   const [folderInfo, setFolderInfo] = useState<FolderInfo | null>(null);
   const [isInspecting, setIsInspecting] = useState(false);
 
-  // Encryption state
+  // What to skip (exactly what is sent to the engine)
+  const [skipped, setSkipped] = useState<string[]>(DEFAULT_SKIPPED);
+  const [skipInput, setSkipInput] = useState("");
+  const [showSkip, setShowSkip] = useState(false);
+
+  // Encryption
   const [isEncrypted, setIsEncrypted] = useState(true);
-  const [passphrase, setPassphrase] = useState("");
-  const [confirmPassphrase, setConfirmPassphrase] = useState("");
-  const [showPassphrase, setShowPassphrase] = useState(false);
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [passwordSaved, setPasswordSaved] = useState(false);
 
-  // Exclusions state
-  const [enableDefaultExclusions, setEnableDefaultExclusions] = useState(true);
-  const [selectedPresets, setSelectedPresets] = useState<string[]>([
-    "node_modules",
-    ".git",
-    "target",
-    "dist",
-  ]);
-  const [customPattern, setCustomPattern] = useState("");
-  const [customPatterns, setCustomPatterns] = useState<string[]>([]);
-
-  // Execution state
+  // Running backup
   const [isBackingUp, setIsBackingUp] = useState(false);
+  const [progress, setProgress] = useState<BackupProgress | null>(null);
   const [backupResult, setBackupResult] = useState<BackupResult | null>(null);
-  const [hasCopiedId, setHasCopiedId] = useState(false);
 
-  // Cloud sync state (shared Google Drive connection)
-  const drive = useGoogleDrive();
-  const isGoogleDriveConnected = drive.connected;
-  const connectedEmail = drive.email;
-  const [autoSyncGoogleDrive, setAutoSyncGoogleDrive] = useState(true);
-  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
-  const [cloudUploadSummary, setCloudUploadSummary] = useState<UploadSummary | null>(null);
-  const [cloudUploadError, setCloudUploadError] = useState<string | null>(null);
+  // Google Drive upload
+  const [uploadToDrive, setUploadToDrive] = useState(true);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadSummary, setUploadSummary] = useState<UploadSummary | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
-  // Passphrase strength calculation
-  const getPassphraseStrength = (pw: string) => {
-    if (!pw) return { score: 0, label: "None", color: "bg-zinc-700" };
-    let score = 0;
-    if (pw.length >= 8) score += 1;
-    if (pw.length >= 12) score += 1;
-    if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
-    if (/[0-9]/.test(pw)) score += 1;
-    if (/[^A-Za-z0-9]/.test(pw)) score += 1;
+  const strength = passwordStrength(password);
+  const passwordsMatch = password.length > 0 && password === confirmPassword;
+  const willUpload = drive.connected && uploadToDrive && isEncrypted;
 
-    if (score <= 2) return { score: 1, label: "Weak", color: "bg-rose-500" };
-    if (score <= 4) return { score: 2, label: "Good", color: "bg-amber-500" };
-    return { score: 3, label: "Strong", color: "bg-emerald-500" };
-  };
+  // Live progress from the backup engine.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<BackupProgress>("backup-progress", (e) => setProgress(e.payload))
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, []);
 
-  const strength = getPassphraseStrength(passphrase);
-
-  // Directory picker handler
-  const handlePickDirectory = async () => {
-    try {
-      const path = await tauriApi.selectDirectory("Select Folder to Backup");
-      if (!path) return;
-      setSelectedPath(path);
-    } catch (e: unknown) {
-      error("Folder picker failed", String(e));
-    }
-  };
-
-  // Re-inspect whenever the folder or the exclusion rules change, so the preview
-  // (file count and size) always matches what the backup will actually contain.
+  // Preview: re-count whenever the folder or the skip list changes, so it matches the backup.
   useEffect(() => {
     if (!selectedPath) return;
     let cancelled = false;
     setIsInspecting(true);
     tauriApi
-      .inspectFolder(selectedPath, enableDefaultExclusions, [
-        ...selectedPresets,
-        ...customPatterns,
-      ])
-      .then((infoResult) => {
-        if (!cancelled) setFolderInfo(infoResult);
+      .inspectFolder(selectedPath, false, skipped)
+      .then((res) => {
+        if (!cancelled) setFolderInfo(res);
       })
       .catch((e: unknown) => {
-        if (!cancelled) error("Failed to inspect folder", String(e));
+        if (!cancelled) error("Couldn't read this folder", String(e));
       })
       .finally(() => {
         if (!cancelled) setIsInspecting(false);
@@ -126,169 +121,120 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedPath, enableDefaultExclusions, selectedPresets, customPatterns]);
+  }, [selectedPath, skipped]);
 
-  // Toggle exclusion presets
-  const togglePreset = (pattern: string) => {
-    setSelectedPresets((prev) =>
-      prev.includes(pattern)
-        ? prev.filter((p) => p !== pattern)
-        : [...prev, pattern]
-    );
-  };
-
-  const handleAddCustomPattern = (e: React.KeyboardEvent | React.MouseEvent) => {
-    if ("key" in e && e.key !== "Enter") return;
-    if (!customPattern.trim()) return;
-    if (!customPatterns.includes(customPattern.trim())) {
-      setCustomPatterns((prev) => [...prev, customPattern.trim()]);
+  const pickFolder = async () => {
+    try {
+      const path = await tauriApi.selectDirectory("Choose a folder to back up");
+      if (path) {
+        setSelectedPath(path);
+        setBackupResult(null);
+      }
+    } catch (e: unknown) {
+      error("Couldn't open the folder picker", String(e));
     }
-    setCustomPattern("");
   };
 
-  const handleRemoveCustomPattern = (pat: string) => {
-    setCustomPatterns((prev) => prev.filter((p) => p !== pat));
+  const addSkip = (raw: string) => {
+    const pattern = raw.trim();
+    if (pattern && !skipped.includes(pattern)) setSkipped((prev) => [...prev, pattern]);
+    setSkipInput("");
   };
 
-  const handleGeneratePassphrase = () => {
-    // Cryptographically secure generator (Math.random is predictable).
-    // 32 characters from a 64-symbol alphabet = 192 bits of entropy; 256 % 64 == 0, so no bias.
-    const chars =
-      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+  const generatePassword = () => {
+    // 32 characters from a 64-symbol alphabet (192 bits); 256 % 64 == 0, so no bias.
+    const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
     let generated = "";
-    for (const b of bytes) {
-      generated += chars[b % chars.length];
-    }
-    setPassphrase(generated);
-    setConfirmPassphrase(generated);
-    setShowPassphrase(true);
-    info("Passphrase generated", "Make sure to keep this safe!");
+    for (const b of bytes) generated += chars[b % chars.length];
+    setPassword(generated);
+    setConfirmPassword(generated);
+    setShowPassword(true);
+    setPasswordSaved(false);
+    info("Password created", "Copy it into your password manager before you continue.");
   };
 
-  // Execute backup
-  const handleStartBackup = async () => {
-    if (!selectedPath) {
-      error("No directory selected", "Please choose a directory to back up.");
-      return;
+  const upload = async (backupId: string, encrypted: boolean) => {
+    if (!encrypted) {
+      const ok = await tauriApi.confirm(
+        "This backup is NOT encrypted. Uploading it puts readable copies of your files (and their names) in Google Drive.\n\nUpload anyway?",
+        "Upload an unencrypted backup?"
+      );
+      if (!ok) return;
     }
+    setIsUploading(true);
+    setUploadError(null);
+    try {
+      const summary = await tauriApi.syncSnapshotToCloud(backupId, "google_drive");
+      setUploadSummary(summary);
+      success(
+        "Uploaded to Google Drive",
+        `${summary.files_uploaded} files (${formatBytes(summary.total_bytes_uploaded)}).`
+      );
+      onBackupCompleted?.();
+    } catch (e: unknown) {
+      setUploadError(String(e));
+      error("Upload to Google Drive failed", String(e));
+    } finally {
+      setIsUploading(false);
+    }
+  };
 
+  const startBackup = async () => {
+    if (!selectedPath) return error("Choose a folder first", "");
     if (isEncrypted) {
-      if (!passphrase.trim()) {
-        error("Passphrase required", "Enter an encryption passphrase.");
-        return;
-      }
-      if (passphrase !== confirmPassphrase) {
-        error("Passphrase mismatch", "Confirmation passphrase does not match.");
-        return;
-      }
+      if (!password.trim()) return error("Enter a password", "It's needed to encrypt this backup.");
+      if (!passwordsMatch) return error("Passwords don't match", "Type the same password twice.");
+      if (!passwordSaved)
+        return error("Save your password first", "Tick the box once your password is stored safely.");
     }
 
     setIsBackingUp(true);
+    setProgress(null);
     setBackupResult(null);
-    setCloudUploadSummary(null);
-    setCloudUploadError(null);
-
-    const allExclusions = [...selectedPresets, ...customPatterns];
+    setUploadSummary(null);
+    setUploadError(null);
 
     try {
       const res = await tauriApi.startBackup({
         source_path: selectedPath,
-        passphrase: isEncrypted ? passphrase : undefined,
-        exclude_patterns: allExclusions,
-        enable_default_exclusions: enableDefaultExclusions,
+        passphrase: isEncrypted ? password : undefined,
+        exclude_patterns: skipped,
+        enable_default_exclusions: false,
       });
-
       setBackupResult(res);
       setIsBackingUp(false);
-      const skippedCount = res.skipped?.length ?? 0;
-      if (skippedCount > 0) {
+      const unreadable = res.skipped?.length ?? 0;
+      if (unreadable > 0) {
         error(
-          "Backup completed with skipped files",
-          `${skippedCount} file(s) could not be read and were left out. See the list below.`
+          "Backup finished, but some files were left out",
+          `${unreadable} file(s) couldn't be read. See the list below.`
         );
       } else {
-        success("Backup Complete", `Snapshot ${res.backup_id} created successfully.`);
+        success("Backup complete", `${res.manifest.total_files} files saved.`);
       }
-
-      // Auto-upload to Google Drive if enabled & connected. Unencrypted backups are never
-      // uploaded automatically: that would put readable copies of the files in the cloud.
-      if (autoSyncGoogleDrive && isGoogleDriveConnected && res.is_encrypted) {
-        setIsSyncingCloud(true);
-        setCloudUploadError(null);
-        try {
-          const summary = await tauriApi.syncSnapshotToCloud(
-            res.backup_id,
-            "google_drive"
-          );
-          setCloudUploadSummary(summary);
-          success(
-            "Uploaded to Google Drive",
-            `Encrypted snapshot synced to Google Drive (${summary.files_uploaded} files, ${formatBytes(
-              summary.total_bytes_uploaded
-            )}).`
-          );
-        } catch (cloudErr: unknown) {
-          const errMsg = String(cloudErr);
-          setCloudUploadError(errMsg);
-          error("Google Drive Upload Failed", errMsg);
-        } finally {
-          setIsSyncingCloud(false);
-        }
-      }
-
-      if (onBackupCompleted) onBackupCompleted();
+      onBackupCompleted?.();
+      if (willUpload && res.is_encrypted) await upload(res.backup_id, true);
     } catch (e: unknown) {
       setIsBackingUp(false);
       error("Backup failed", String(e));
     }
   };
 
-  const handleManualSync = async (snapshotId: string) => {
-    if (backupResult && !backupResult.is_encrypted) {
-      const ok = await tauriApi.confirm(
-        "This snapshot is NOT encrypted. Uploading it puts readable copies of your files (and their names) in Google Drive.\n\nUpload anyway?",
-        "Upload unencrypted backup?"
-      );
-      if (!ok) return;
-    }
-    setIsSyncingCloud(true);
-    setCloudUploadError(null);
-    try {
-      const summary = await tauriApi.syncSnapshotToCloud(
-        snapshotId,
-        "google_drive"
-      );
-      setCloudUploadSummary(summary);
-      success(
-        "Uploaded to Google Drive",
-        `${backupResult?.is_encrypted === false ? "Snapshot" : "Encrypted snapshot"} synced to Google Drive (${summary.files_uploaded} files, ${formatBytes(
-          summary.total_bytes_uploaded
-        )}).`
-      );
-      if (onBackupCompleted) onBackupCompleted();
-    } catch (err: unknown) {
-      const errMsg = String(err);
-      setCloudUploadError(errMsg);
-      error("Google Drive Upload Failed", errMsg);
-    } finally {
-      setIsSyncingCloud(false);
-    }
-  };
-
-  const copySnapshotId = (id: string) => {
-    navigator.clipboard.writeText(id);
-    setHasCopiedId(true);
-    setTimeout(() => setHasCopiedId(false), 2000);
-  };
+  const busy = isBackingUp || isUploading;
+  const pct =
+    progress && progress.bytes_total > 0
+      ? Math.min(100, Math.round((progress.bytes_done / progress.bytes_total) * 100))
+      : progress && progress.files_total > 0
+      ? Math.round((progress.files_done / progress.files_total) * 100)
+      : 0;
 
   return (
     <div className="space-y-6 pb-12">
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Left Column: Source & Exclusions (2 cols) */}
         <div className="lg:col-span-2 space-y-6">
-          {/* Source Selection Card */}
+          {/* 1. Folder */}
           <div className="p-6 bg-zinc-900 border border-zinc-800 rounded-2xl shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-3">
@@ -296,443 +242,384 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                   <Folder className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-semibold text-zinc-100">
-                    Source Directory
-                  </h3>
-                  <p className="text-xs text-zinc-400">
-                    Select local folder or project to snapshot
-                  </p>
+                  <h3 className="text-sm font-semibold text-zinc-100">What do you want to back up?</h3>
+                  <p className="text-xs text-zinc-400">Choose a folder: documents, photos, a project…</p>
                 </div>
               </div>
-              <button
-                onClick={handlePickDirectory}
-                disabled={isBackingUp}
-                className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-semibold rounded-xl shadow-lg shadow-blue-600/20 transition-all cursor-pointer disabled:opacity-50"
-              >
-                <FolderOpen className="w-4 h-4" />
-                <span>Browse Folder</span>
-              </button>
+              {selectedPath && (
+                <button
+                  onClick={pickFolder}
+                  disabled={busy}
+                  className="flex items-center gap-2 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold rounded-xl border border-zinc-700 cursor-pointer disabled:opacity-50"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  <span>Change</span>
+                </button>
+              )}
             </div>
 
             {selectedPath ? (
-              <div className="p-4 bg-zinc-950/70 border border-zinc-800/80 rounded-xl space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-xs text-zinc-300 break-all select-all">
-                    {selectedPath}
-                  </span>
-                </div>
-                {isInspecting ? (
-                  <div className="text-xs text-zinc-400 flex items-center gap-2">
-                    <span className="animate-spin inline-block w-3 h-3 border-2 border-blue-500 border-t-transparent rounded-full" />
-                    Scanning directory files...
-                  </div>
-                ) : folderInfo ? (
-                  <div className="flex items-center gap-4 pt-2 border-t border-zinc-800/60 text-xs text-zinc-400">
-                    <div>
-                      Files:{" "}
+              <div className="p-4 bg-zinc-950/70 border border-zinc-800/80 rounded-xl space-y-2">
+                <div className="font-mono text-xs text-zinc-300 break-all">{selectedPath}</div>
+                <div className="text-xs text-zinc-400">
+                  {isInspecting ? (
+                    <span className="flex items-center gap-2">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Counting files…
+                    </span>
+                  ) : folderInfo ? (
+                    <>
                       <span className="text-zinc-200 font-semibold">
                         {folderInfo.file_count.toLocaleString()}
-                      </span>
-                    </div>
-                    <span className="text-zinc-600">|</span>
-                    <div>
-                      Size:{" "}
-                      <span className="text-zinc-200 font-semibold font-mono">
+                      </span>{" "}
+                      files ·{" "}
+                      <span className="text-zinc-200 font-semibold">
                         {formatBytes(folderInfo.total_size_bytes)}
-                      </span>
-                    </div>
-                  </div>
-                ) : null}
+                      </span>{" "}
+                      will be backed up
+                    </>
+                  ) : null}
+                </div>
               </div>
             ) : (
-              <div
-                onClick={handlePickDirectory}
-                className="border-2 border-dashed border-zinc-800 hover:border-zinc-700 bg-zinc-950/30 rounded-xl p-8 text-center cursor-pointer transition-colors"
+              <button
+                type="button"
+                onClick={pickFolder}
+                className="w-full border-2 border-dashed border-zinc-800 hover:border-blue-500/50 bg-zinc-950/30 rounded-xl p-8 text-center cursor-pointer transition-colors"
               >
                 <FolderOpen className="w-8 h-8 text-zinc-500 mx-auto mb-2" />
-                <p className="text-xs text-zinc-400 font-medium">
-                  Click here to select a folder for backup
-                </p>
-                <p className="text-[11px] text-zinc-600 mt-1">
-                  Supports code repositories, documents, or entire workspaces
-                </p>
-              </div>
+                <p className="text-sm text-zinc-200 font-medium">Choose folder</p>
+              </button>
             )}
           </div>
 
-          {/* Exclusions Card */}
+          {/* 2. Files to skip */}
           <div className="p-6 bg-zinc-900 border border-zinc-800 rounded-2xl shadow-xl space-y-4">
-            <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => setShowSkip((v) => !v)}
+              className="w-full flex items-center justify-between cursor-pointer text-left"
+            >
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-xl bg-purple-500/10 text-purple-400 flex items-center justify-center border border-purple-500/20">
                   <Layers className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-semibold text-zinc-100">
-                    Exclusion Filters
-                  </h3>
+                  <h3 className="text-sm font-semibold text-zinc-100">Files to skip</h3>
                   <p className="text-xs text-zinc-400">
-                    Ignore temporary files, dependencies, and build caches
+                    {skipped.length === 0
+                      ? "Nothing is skipped."
+                      : `${skipped.length} rule${skipped.length === 1 ? "" : "s"}: ${skipped
+                          .slice(0, 3)
+                          .join(", ")}${skipped.length > 3 ? "…" : ""}`}
                   </p>
                 </div>
               </div>
-              <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-400">
-                <input
-                  type="checkbox"
-                  checked={enableDefaultExclusions}
-                  onChange={(e) => setEnableDefaultExclusions(e.target.checked)}
-                  className="rounded bg-zinc-800 border-zinc-700 text-blue-600 focus:ring-0"
+              <span className="flex items-center gap-1 text-xs text-zinc-400">
+                {showSkip ? "Done" : "Edit"}
+                <ChevronDown
+                  className={`w-4 h-4 transition-transform ${showSkip ? "rotate-180" : ""}`}
                 />
-                <span>Default rules</span>
-              </label>
-            </div>
+              </span>
+            </button>
 
-            {/* Presets */}
-            <div>
-              <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2">
-                Quick Preset Chips
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {PRESET_EXCLUSIONS.map((preset) => {
-                  const active = selectedPresets.includes(preset);
-                  return (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => togglePreset(preset)}
-                      className={`text-xs px-2.5 py-1 rounded-lg border font-mono transition-all cursor-pointer ${
-                        active
-                          ? "bg-purple-600/20 border-purple-500/40 text-purple-300"
-                          : "bg-zinc-950/60 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      {active ? "✓ " : "+ "}
-                      {preset}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Custom pattern input */}
-            <div className="pt-2">
-              <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2">
-                Custom Patterns
-              </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  placeholder="e.g. *.tmp, secret.key, raw_videos"
-                  value={customPattern}
-                  onChange={(e) => setCustomPattern(e.target.value)}
-                  onKeyDown={handleAddCustomPattern}
-                  className="flex-1 bg-zinc-950/80 border border-zinc-800 rounded-xl px-3.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-blue-500 font-mono"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddCustomPattern}
-                  className="px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
-                >
-                  Add
-                </button>
-              </div>
-
-              {customPatterns.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 mt-2">
-                  {customPatterns.map((pat) => (
+            {showSkip && (
+              <div className="space-y-3">
+                <p className="text-[11px] text-zinc-500">
+                  Matches file or folder names anywhere inside the folder. Use * as a wildcard, e.g.{" "}
+                  <span className="font-mono">*.log</span>. Click × to stop skipping something.
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {skipped.map((pat) => (
                     <span
                       key={pat}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-zinc-800/80 border border-zinc-700/60 text-xs font-mono text-zinc-300"
+                      className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-lg bg-zinc-800/80 border border-zinc-700/60 text-xs font-mono text-zinc-300"
                     >
                       {pat}
                       <button
-                        onClick={() => handleRemoveCustomPattern(pat)}
-                        className="text-zinc-400 hover:text-rose-400 ml-1 cursor-pointer"
+                        type="button"
+                        onClick={() => setSkipped((prev) => prev.filter((p) => p !== pat))}
+                        className="text-zinc-500 hover:text-rose-400 cursor-pointer"
+                        aria-label={`Stop skipping ${pat}`}
                       >
-                        ×
+                        <X className="w-3.5 h-3.5" />
                       </button>
                     </span>
                   ))}
                 </div>
-              )}
-            </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Add a name or pattern, e.g. videos or *.iso"
+                    value={skipInput}
+                    onChange={(e) => setSkipInput(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && addSkip(skipInput)}
+                    className="flex-1 bg-zinc-950/80 border border-zinc-800 rounded-xl px-3.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-blue-500 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => addSkip(skipInput)}
+                    className="px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold rounded-xl cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {SUGGESTED_SKIPS.some((s) => !skipped.includes(s)) && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
+                    <span>Suggestions:</span>
+                    {SUGGESTED_SKIPS.filter((s) => !skipped.includes(s)).map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => addSkip(s)}
+                        className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border border-zinc-800 hover:border-zinc-600 font-mono text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Right Column: Encryption & Action (1 col) */}
+        {/* 3. Protect + back up */}
         <div className="space-y-6">
           <div className="p-6 bg-zinc-900 border border-zinc-800 rounded-2xl shadow-xl space-y-4">
-            <div className="flex items-center justify-between">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center border border-emerald-500/20">
-                  <Shield className="w-5 h-5" />
+                  <ShieldCheck className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-semibold text-zinc-100">
-                    AES-256 GCM
-                  </h3>
-                  <p className="text-xs text-zinc-400">Client-side encryption</p>
+                  <h3 className="text-sm font-semibold text-zinc-100">Encrypt this backup</h3>
+                  <p className="text-xs text-zinc-400">Recommended: only your password can open it</p>
                 </div>
               </div>
-              <label className="relative inline-flex items-center cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={isEncrypted}
-                  onChange={(e) => setIsEncrypted(e.target.checked)}
-                  className="sr-only peer"
-                />
-                <div className="w-11 h-6 bg-zinc-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
-              </label>
-            </div>
+              <input
+                type="checkbox"
+                checked={isEncrypted}
+                onChange={(e) => setIsEncrypted(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="relative w-11 h-6 shrink-0 bg-zinc-800 rounded-full peer-checked:bg-emerald-600 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full" />
+            </label>
 
             {isEncrypted ? (
-              <div className="space-y-3 pt-2">
+              <div className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-zinc-300">
-                    Passphrase
-                  </label>
+                  <span className="text-xs font-medium text-zinc-300">Password</span>
                   <button
                     type="button"
-                    onClick={handleGeneratePassphrase}
+                    onClick={generatePassword}
                     className="text-[11px] text-blue-400 hover:text-blue-300 flex items-center gap-1 cursor-pointer"
                   >
                     <Sparkles className="w-3 h-3" />
-                    <span>Generate</span>
+                    Create one for me
                   </button>
                 </div>
-
                 <div className="relative">
                   <input
-                    type={showPassphrase ? "text" : "password"}
-                    placeholder="Enter strong encryption passphrase"
-                    value={passphrase}
-                    onChange={(e) => setPassphrase(e.target.value)}
+                    type={showPassword ? "text" : "password"}
+                    placeholder="Choose a strong password"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setPasswordSaved(false);
+                    }}
                     className="w-full bg-zinc-950/80 border border-zinc-800 rounded-xl px-3.5 py-2.5 pr-10 text-xs text-zinc-200 focus:outline-none focus:border-emerald-500 font-mono"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowPassphrase(!showPassphrase)}
+                    onClick={() => setShowPassword(!showPassword)}
                     className="absolute right-3 top-2.5 text-zinc-500 hover:text-zinc-300"
+                    aria-label={showPassword ? "Hide password" : "Show password"}
                   >
-                    {showPassphrase ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-
-                {/* Password strength meter */}
-                {passphrase && (
+                {password && (
                   <div className="space-y-1">
                     <div className="flex justify-between text-[10px] text-zinc-400">
-                      <span>Entropy Strength</span>
-                      <span className="font-semibold text-zinc-300">
-                        {strength.label}
-                      </span>
+                      <span>Password strength</span>
+                      <span className="font-semibold text-zinc-300">{strength.label}</span>
                     </div>
                     <div className="h-1.5 w-full bg-zinc-800 rounded-full overflow-hidden flex gap-1">
-                      <div
-                        className={`h-full transition-all duration-300 rounded-full ${strength.color} ${
-                          strength.score >= 1 ? "w-1/3" : "w-0"
-                        }`}
-                      />
-                      <div
-                        className={`h-full transition-all duration-300 rounded-full ${strength.color} ${
-                          strength.score >= 2 ? "w-1/3" : "w-0"
-                        }`}
-                      />
-                      <div
-                        className={`h-full transition-all duration-300 rounded-full ${strength.color} ${
-                          strength.score >= 3 ? "w-1/3" : "w-0"
-                        }`}
-                      />
+                      {[1, 2, 3].map((n) => (
+                        <div
+                          key={n}
+                          className={`h-full rounded-full transition-all ${strength.color} ${
+                            strength.score >= n ? "w-1/3" : "w-0"
+                          }`}
+                        />
+                      ))}
                     </div>
                   </div>
                 )}
+                <input
+                  type={showPassword ? "text" : "password"}
+                  placeholder="Type the password again"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  className={`w-full bg-zinc-950/80 border rounded-xl px-3.5 py-2.5 text-xs text-zinc-200 focus:outline-none font-mono ${
+                    confirmPassword && !passwordsMatch
+                      ? "border-rose-500/60 focus:border-rose-500"
+                      : "border-zinc-800 focus:border-emerald-500"
+                  }`}
+                />
+                {confirmPassword && !passwordsMatch && (
+                  <p className="text-[11px] text-rose-400">The passwords don't match.</p>
+                )}
 
-                <div>
-                  <label className="text-xs font-medium text-zinc-300 mb-1 block">
-                    Confirm Passphrase
+                <div className="p-3 bg-amber-500/10 border border-amber-500/25 rounded-xl space-y-2">
+                  <p className="text-[11px] text-amber-200 flex gap-2 leading-relaxed">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+                    If you forget this password, nobody (not even us) can recover these files.
+                  </p>
+                  <label className="flex items-center gap-2 text-[11px] text-zinc-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={passwordSaved}
+                      onChange={(e) => setPasswordSaved(e.target.checked)}
+                      className="rounded bg-zinc-800 border-zinc-600"
+                    />
+                    I've saved this password somewhere safe
                   </label>
-                  <input
-                    type={showPassphrase ? "text" : "password"}
-                    placeholder="Repeat passphrase"
-                    value={confirmPassphrase}
-                    onChange={(e) => setConfirmPassphrase(e.target.value)}
-                    className="w-full bg-zinc-950/80 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-zinc-200 focus:outline-none focus:border-emerald-500 font-mono"
-                  />
                 </div>
               </div>
             ) : (
-              <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-start gap-2.5 text-xs text-amber-300">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-start gap-2.5 text-[11px] text-amber-300">
+                <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>
-                  Backup will be created unencrypted. Enable AES-256 for maximum
-                  privacy. Unencrypted backups are never uploaded to the cloud automatically.
+                  Anyone with access to this backup can read it. Unencrypted backups are never
+                  uploaded to Google Drive automatically.
                 </span>
               </div>
             )}
 
-            {/* Cloud Target: Google Drive */}
+            {/* Google Drive */}
             <div className="p-4 bg-zinc-950/60 border border-zinc-800 rounded-xl space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center border border-indigo-500/20">
-                    <Cloud className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-semibold text-zinc-200">
-                      Google Drive Sync
-                    </h4>
-                    <p className="text-[11px] text-zinc-400">
-                      {isGoogleDriveConnected
-                        ? `Connected (${connectedEmail || "Google Account"})`
-                        : "Not connected"}
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Cloud className="w-4 h-4 text-indigo-400 shrink-0" />
+                  <div className="min-w-0">
+                    <h4 className="text-xs font-semibold text-zinc-200">Also upload to Google Drive</h4>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      {drive.connected ? drive.email || "Connected" : "Not connected"}
                     </p>
                   </div>
                 </div>
-
-                {isGoogleDriveConnected ? (
-                  <label className="relative inline-flex items-center cursor-pointer">
+                {drive.connected && (
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
                     <input
                       type="checkbox"
-                      checked={autoSyncGoogleDrive}
-                      onChange={(e) => setAutoSyncGoogleDrive(e.target.checked)}
+                      checked={uploadToDrive}
+                      onChange={(e) => setUploadToDrive(e.target.checked)}
                       className="sr-only peer"
+                      aria-label="Upload to Google Drive after the backup"
                     />
-                    <div className="w-9 h-5 bg-zinc-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                    <div className="w-9 h-5 bg-zinc-800 rounded-full peer-checked:bg-indigo-600 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-full" />
                   </label>
-                ) : null}
+                )}
               </div>
-              <p className="text-[11px] text-zinc-400 leading-relaxed">
-                {isGoogleDriveConnected
-                  ? !isEncrypted
-                    ? "Encryption is off, so this backup will NOT be uploaded automatically. You can still upload it manually afterwards."
-                    : autoSyncGoogleDrive
-                    ? "Will automatically upload the encrypted snapshot to Google Drive upon completion."
-                    : "Automatic upload to Google Drive is disabled."
-                  : "Keep a copy off this computer: connect Google Drive and encrypted backups are uploaded automatically."}
-              </p>
-              {!isGoogleDriveConnected && drive.loaded && (
-                <ConnectGoogleDriveButton size="sm" className="w-full" />
+              {drive.connected ? (
+                <p className="text-[11px] text-zinc-500">
+                  {!isEncrypted
+                    ? "Turn on encryption to upload automatically. You can still upload this backup by hand later."
+                    : uploadToDrive
+                    ? "Uploaded right after the backup finishes. Google only ever sees encrypted data."
+                    : "This backup stays on this computer only."}
+                </p>
+              ) : (
+                drive.loaded && (
+                  <>
+                    <p className="text-[11px] text-zinc-500">
+                      Keep a copy off this computer in case it's lost or broken.
+                    </p>
+                    <ConnectGoogleDriveButton size="sm" className="w-full" />
+                  </>
+                )
               )}
             </div>
 
-            {/* Execute Button */}
-            <div className="pt-4">
-              <button
-                type="button"
-                onClick={handleStartBackup}
-                disabled={isBackingUp || isSyncingCloud || !selectedPath}
-                className="w-full py-3 px-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 active:from-blue-700 active:to-indigo-700 text-white text-xs font-semibold rounded-xl shadow-lg shadow-blue-500/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {isBackingUp ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-white" />
-                    <span>Encrypting & Storing...</span>
-                  </>
-                ) : isSyncingCloud ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-white" />
-                    <span>Uploading to Google Drive...</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-4 h-4 fill-white" />
-                    <span>Create Snapshot</span>
-                  </>
-                )}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={startBackup}
+              disabled={busy || !selectedPath}
+              className="w-full py-3 px-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-sm font-semibold rounded-xl shadow-lg shadow-blue-500/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isBackingUp ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Backing up…
+                </>
+              ) : isUploading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Uploading to Google Drive…
+                </>
+              ) : (
+                <>
+                  <Lock className="w-4 h-4" />
+                  Back up now
+                </>
+              )}
+            </button>
+
+            {isBackingUp && (
+              <div className="space-y-1.5" aria-live="polite">
+                <div className="h-2 w-full bg-zinc-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 rounded-full transition-all duration-200"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <div className="flex justify-between text-[11px] text-zinc-400">
+                  <span>
+                    {progress && progress.files_total > 0
+                      ? `${progress.files_done.toLocaleString()} of ${progress.files_total.toLocaleString()} files`
+                      : "Getting ready…"}
+                  </span>
+                  <span>{pct}%</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Backup Result Summary Modal/Card */}
+      {/* Result */}
       {backupResult && (
-        <div className="p-6 bg-emerald-950/20 border border-emerald-500/30 rounded-2xl animate-in fade-in slide-in-from-bottom-3 space-y-4">
-          <div className="flex items-center justify-between">
+        <div className="p-6 bg-emerald-950/20 border border-emerald-500/30 rounded-2xl space-y-4">
+          <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
                 <CheckCircle2 className="w-5 h-5" />
               </div>
               <div>
-                <h4 className="text-sm font-semibold text-emerald-300">
-                  Snapshot Created Successfully
-                </h4>
+                <h4 className="text-sm font-semibold text-emerald-300">Backup complete</h4>
                 <p className="text-xs text-zinc-400">
-                  Completed in {backupResult.elapsed_millis}ms
+                  {backupResult.manifest.total_files.toLocaleString()} files ·{" "}
+                  {formatBytes(backupResult.manifest.total_size_bytes)} ·{" "}
+                  {backupResult.is_encrypted ? "Encrypted" : "Not encrypted"}
                 </p>
               </div>
             </div>
-
             <button
-              onClick={() =>
-                tauriApi.revealInExplorer(backupResult.target_directory)
-              }
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 rounded-lg text-xs font-medium text-zinc-300 cursor-pointer"
+              onClick={() => tauriApi.revealInExplorer(backupResult.target_directory)}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 rounded-lg text-xs font-medium text-zinc-300 cursor-pointer shrink-0"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>Reveal in Explorer</span>
+              Open folder
             </button>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 p-4 bg-zinc-950/60 rounded-xl border border-zinc-800/80 text-xs">
-            <div>
-              <span className="text-zinc-500 block">Snapshot ID</span>
-              <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="font-mono text-zinc-200 font-medium truncate">
-                  {backupResult.backup_id}
-                </span>
-                <button
-                  onClick={() => copySnapshotId(backupResult.backup_id)}
-                  className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
-                >
-                  {hasCopiedId ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <span className="text-zinc-500 block">Files Saved</span>
-              <span className="font-semibold text-zinc-200 text-sm mt-0.5 block">
-                {backupResult.manifest.total_files}
-              </span>
-            </div>
-
-            <div>
-              <span className="text-zinc-500 block">
-                {backupResult.is_encrypted ? "Encrypted Data" : "Data Size"}
-              </span>
-              <span className="font-mono text-zinc-200 font-semibold text-sm mt-0.5 block">
-                {formatBytes(backupResult.manifest.total_size_bytes)}
-              </span>
-            </div>
-
-            <div>
-              <span className="text-zinc-500 block">Cipher Status</span>
-              <span
-                className={`inline-flex items-center gap-1 mt-1 text-[11px] font-medium ${
-                  backupResult.is_encrypted ? "text-emerald-400" : "text-amber-400"
-                }`}
-              >
-                <Lock className="w-3 h-3" />
-                {backupResult.is_encrypted ? "AES-256 (Argon2id)" : "Plaintext"}
-              </span>
-            </div>
-          </div>
-
-          {/* Files that could not be read */}
           {(backupResult.skipped?.length ?? 0) > 0 && (
             <div className="p-4 bg-amber-950/30 border border-amber-500/40 rounded-xl space-y-2">
               <h5 className="text-xs font-semibold text-amber-300 flex items-center gap-2">
                 <AlertCircle className="w-4 h-4" />
-                {backupResult.skipped!.length} item(s) could not be read and are NOT in this backup
+                {backupResult.skipped!.length} file(s) couldn't be read and are NOT in this backup
               </h5>
               <div className="max-h-40 overflow-y-auto space-y-1">
                 {backupResult.skipped!.map((s, i) => (
@@ -747,76 +634,47 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
             </div>
           )}
 
-          {/* Cloud Sync In-Progress Banner */}
-          {isSyncingCloud && (
-            <div className="p-4 bg-indigo-950/40 border border-indigo-500/40 rounded-xl flex items-center justify-between gap-4 animate-pulse">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                </div>
-                <div>
-                  <h5 className="text-xs font-semibold text-indigo-200">
-                    Uploading {backupResult.is_encrypted ? "Encrypted " : ""}Snapshot to Google Drive...
-                  </h5>
-                  <p className="text-[11px] text-zinc-400">
-                    Sending {backupResult.manifest.total_files} files ({formatBytes(backupResult.manifest.total_size_bytes)}) to "Secure Backup Vault". This may take a moment depending on network speed.
-                  </p>
-                </div>
-              </div>
-              <span className="text-[11px] font-mono text-indigo-300 font-medium shrink-0 hidden sm:inline">
-                Syncing files...
-              </span>
+          {/* Google Drive status for this backup */}
+          {isUploading ? (
+            <div className="p-3 bg-indigo-950/40 border border-indigo-500/40 rounded-xl flex items-center gap-3 text-xs text-indigo-200">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              Uploading to Google Drive… this can take a while for large folders.
             </div>
-          )}
-
-          {/* Cloud Sync Success Banner */}
-          {cloudUploadSummary && (
-            <div className="p-4 bg-emerald-950/30 border border-emerald-500/40 rounded-xl flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
-                  <Cloud className="w-5 h-5" />
-                </div>
-                <div>
-                  <h5 className="text-xs font-semibold text-emerald-300">
-                    ✓ Google Drive Cloud Backup Verified
-                  </h5>
-                  <p className="text-[11px] text-zinc-400">
-                    All {cloudUploadSummary.files_uploaded} files ({formatBytes(cloudUploadSummary.total_bytes_uploaded)}) and the {backupResult.is_encrypted ? "encrypted " : ""}manifest are stored in your Google Drive vault and their sizes were verified.
-                  </p>
-                </div>
-              </div>
-              <span className="text-[10px] font-semibold px-2.5 py-1 rounded-full bg-emerald-900/60 border border-emerald-700/60 text-emerald-300 shrink-0">
-                Cloud Vault Synchronized
-              </span>
+          ) : uploadSummary ? (
+            <div className="p-3 bg-emerald-950/30 border border-emerald-500/40 rounded-xl flex items-center gap-3 text-xs text-emerald-300">
+              <Cloud className="w-4 h-4" />
+              Uploaded to Google Drive: {uploadSummary.files_uploaded} files (
+              {formatBytes(uploadSummary.total_bytes_uploaded)}).
             </div>
-          )}
-
-          {/* Cloud Sync Error Banner */}
-          {cloudUploadError && (
-            <div className="p-4 bg-rose-950/30 border border-rose-500/40 rounded-xl flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center shrink-0">
-                  <AlertCircle className="w-5 h-5" />
-                </div>
-                <div>
-                  <h5 className="text-xs font-semibold text-rose-300">
-                    Google Drive Upload Paused
-                  </h5>
-                  <p className="text-[11px] text-zinc-400">
-                    {cloudUploadError}
-                  </p>
-                </div>
-              </div>
+          ) : uploadError ? (
+            <div className="p-3 bg-rose-950/30 border border-rose-500/40 rounded-xl flex items-center justify-between gap-3 text-xs">
+              <span className="text-rose-300 flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span className="truncate" title={uploadError}>
+                  Upload to Google Drive didn't finish: {uploadError}
+                </span>
+              </span>
               <button
                 type="button"
-                onClick={() => handleManualSync(backupResult.backup_id)}
-                disabled={isSyncingCloud}
-                className="text-xs px-3 py-1.5 bg-rose-600/30 hover:bg-rose-600/40 border border-rose-500/40 text-rose-200 rounded-lg font-medium cursor-pointer shrink-0 disabled:opacity-50"
+                onClick={() => upload(backupResult.backup_id, backupResult.is_encrypted)}
+                className="px-3 py-1.5 bg-rose-600/30 hover:bg-rose-600/40 border border-rose-500/40 text-rose-200 rounded-lg font-medium cursor-pointer shrink-0"
               >
-                Retry Upload
+                Try again
               </button>
             </div>
-          )}
+          ) : drive.connected ? (
+            <div className="flex items-center justify-between gap-3 text-xs text-zinc-400">
+              <span>This backup is only on this computer.</span>
+              <button
+                type="button"
+                onClick={() => upload(backupResult.backup_id, backupResult.is_encrypted)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/30 text-indigo-300 rounded-lg font-medium cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                Upload to Drive
+              </button>
+            </div>
+          ) : null}
         </div>
       )}
     </div>
