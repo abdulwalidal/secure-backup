@@ -20,6 +20,7 @@ import {
 import { tauriApi, formatBytes } from "../../services/tauri";
 import type { FolderInfo, BackupResult, UploadSummary } from "../../types";
 import { useToast } from "../common/Toast";
+import { useGoogleDrive, ConnectGoogleDriveButton } from "../common/GoogleDrive";
 
 const PRESET_EXCLUSIONS = [
   "node_modules",
@@ -64,45 +65,14 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   const [backupResult, setBackupResult] = useState<BackupResult | null>(null);
   const [hasCopiedId, setHasCopiedId] = useState(false);
 
-  // Cloud sync state
-  const [isGoogleDriveConnected, setIsGoogleDriveConnected] = useState(false);
-  const [connectedEmail, setConnectedEmail] = useState<string | null>(null);
-  const [autoSyncGoogleDrive, setAutoSyncGoogleDrive] = useState(false);
+  // Cloud sync state (shared Google Drive connection)
+  const drive = useGoogleDrive();
+  const isGoogleDriveConnected = drive.connected;
+  const connectedEmail = drive.email;
+  const [autoSyncGoogleDrive, setAutoSyncGoogleDrive] = useState(true);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [cloudUploadSummary, setCloudUploadSummary] = useState<UploadSummary | null>(null);
   const [cloudUploadError, setCloudUploadError] = useState<string | null>(null);
-
-  useEffect(() => {
-    tauriApi
-      .getCloudProviders()
-      .then((providers) => {
-        if (Array.isArray(providers)) {
-          const gdrive = providers.find((p) => {
-            const type = String(p.provider_type || "")
-              .toLowerCase()
-              .replace(/[^a-z]/g, "");
-            const name = String(p.name || "")
-              .toLowerCase()
-              .replace(/[^a-z]/g, "");
-            return (
-              type === "googledrive" ||
-              name.includes("googledrive") ||
-              name.includes("google")
-            );
-          });
-          if (gdrive && Boolean(gdrive.is_connected)) {
-            setIsGoogleDriveConnected(true);
-            setConnectedEmail(gdrive.account_email || null);
-            setAutoSyncGoogleDrive(true);
-          } else {
-            setIsGoogleDriveConnected(false);
-            setConnectedEmail(null);
-            setAutoSyncGoogleDrive(false);
-          }
-        }
-      })
-      .catch(() => {});
-  }, []);
 
   // Passphrase strength calculation
   const getPassphraseStrength = (pw: string) => {
@@ -633,11 +603,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                     />
                     <div className="w-9 h-5 bg-zinc-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
                   </label>
-                ) : (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700">
-                    Offline
-                  </span>
-                )}
+                ) : null}
               </div>
               <p className="text-[11px] text-zinc-400 leading-relaxed">
                 {isGoogleDriveConnected
@@ -646,8 +612,11 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
                     : autoSyncGoogleDrive
                     ? "Will automatically upload the encrypted snapshot to Google Drive upon completion."
                     : "Automatic upload to Google Drive is disabled."
-                  : "Connect your Google Drive in Settings to automatically upload encrypted backups off-site."}
+                  : "Keep a copy off this computer: connect Google Drive and encrypted backups are uploaded automatically."}
               </p>
+              {!isGoogleDriveConnected && drive.loaded && (
+                <ConnectGoogleDriveButton size="sm" className="w-full" />
+              )}
             </div>
 
             {/* Execute Button */}
