@@ -473,7 +473,7 @@ impl GoogleDriveProvider {
             is_supported: true,
             account_email: Some(email),
             storage_used_bytes: None,
-            storage_total_bytes: Some(15 * 1024 * 1024 * 1024), // 15 GB free tier baseline
+            storage_total_bytes: None,
         })
     }
 

@@ -13,8 +13,7 @@ use commands::{
     discover_cloud_snapshots, get_backup_history, get_cloud_providers, get_database_snapshot_files,
     get_database_snapshots, get_database_stats, get_gdrive_config, get_storage_stats,
     inspect_folder, rebuild_database_from_cloud, restore_snapshot, set_gdrive_credentials,
-    start_local_backup, sync_snapshot_to_cloud, test_encryption_roundtrip,
-    verify_snapshot_passphrase,
+    start_local_backup, sync_snapshot_to_cloud, verify_snapshot_passphrase,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -40,7 +39,6 @@ pub fn run() {
             start_local_backup,
             get_backup_history,
             delete_backup_snapshot,
-            test_encryption_roundtrip,
             get_database_snapshots,
             get_database_snapshot_files,
             get_database_stats,

@@ -1,5 +1,5 @@
 import React from "react";
-import { HardDrive, Cloud, Database } from "lucide-react";
+import { HardDrive, Database } from "lucide-react";
 import type { StorageStats, DatabaseStats } from "../../types";
 import { formatBytes } from "../../services/tauri";
 
@@ -8,7 +8,6 @@ interface HeaderProps {
   subtitle: string;
   storageStats?: StorageStats | null;
   dbStats?: DatabaseStats | null;
-  onRefresh?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -50,11 +49,6 @@ export const Header: React.FC<HeaderProps> = ({
             </span>
           </div>
         )}
-
-        <div className="flex items-center gap-1.5 text-xs bg-zinc-900/50 border border-zinc-800/50 px-2.5 py-1.5 rounded-lg text-zinc-400">
-          <Cloud className="w-3.5 h-3.5 text-indigo-400" />
-          <span className="text-[11px]">Drive Ready</span>
-        </div>
       </div>
     </header>
   );

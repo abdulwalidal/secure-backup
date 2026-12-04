@@ -166,56 +166,6 @@ pub async fn delete_backup_snapshot(snapshot_id: String) -> CommandResult<bool> 
 }
 
 #[tauri::command]
-pub fn test_encryption_roundtrip(sample_text: String, passphrase: String) -> CommandResult<String> {
-    use crate::encryption::{decrypt_bytes, derive_key, encrypt_bytes, generate_salt};
-    use zeroize::Zeroize;
-
-    let salt = generate_salt();
-    let mut key = match derive_key(&passphrase, &salt) {
-        Ok(k) => k,
-        Err(e) => {
-            return CommandResult {
-                success: false,
-                data: None,
-                error: Some(e),
-            }
-        }
-    };
-
-    let (ciphertext, nonce) = match encrypt_bytes(sample_text.as_bytes(), &key) {
-        Ok(res) => res,
-        Err(e) => {
-            key.zeroize();
-            return CommandResult {
-                success: false,
-                data: None,
-                error: Some(e),
-            };
-        }
-    };
-
-    let dec_res = decrypt_bytes(&ciphertext, &nonce, &key);
-    key.zeroize();
-
-    match dec_res {
-        Ok(mut dec) => {
-            let recovered = String::from_utf8_lossy(&dec).to_string();
-            dec.zeroize();
-            CommandResult {
-                success: true,
-                data: Some(recovered),
-                error: None,
-            }
-        }
-        Err(e) => CommandResult {
-            success: false,
-            data: None,
-            error: Some(e),
-        },
-    }
-}
-
-#[tauri::command]
 pub fn get_database_snapshots() -> CommandResult<Vec<crate::models::SnapshotRecord>> {
     let conn = match crate::db::get_connection() {
         Ok(c) => c,

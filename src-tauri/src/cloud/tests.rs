@@ -74,14 +74,9 @@ fn test_all_provider_statuses() {
     let conn = setup_test_db();
     let list = get_all_provider_statuses(&conn);
 
-    assert_eq!(list.len(), 5);
+    assert_eq!(list.len(), 1);
     assert_eq!(list[0].provider_type, CloudProviderType::GoogleDrive);
     assert!(list[0].is_supported);
-    assert_eq!(list[1].provider_type, CloudProviderType::Mega);
-    assert!(!list[1].is_supported);
-    assert_eq!(list[2].provider_type, CloudProviderType::ProtonDrive);
-    assert_eq!(list[3].provider_type, CloudProviderType::Filen);
-    assert_eq!(list[4].provider_type, CloudProviderType::S3);
 }
 
 #[test]
