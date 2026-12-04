@@ -33,7 +33,7 @@ export const Header: React.FC<HeaderProps> = ({
         {dbStats && (
           <div className="flex items-center gap-2 bg-zinc-900/80 border border-zinc-800/80 px-3 py-1.5 rounded-lg text-xs text-zinc-300">
             <Database className="w-3.5 h-3.5 text-blue-400" />
-            <span className="text-zinc-400">Snapshots:</span>
+            <span className="text-zinc-400">Backups:</span>
             <span className="font-semibold text-zinc-200">
               {dbStats.total_snapshots ?? 0}
             </span>
@@ -47,7 +47,7 @@ export const Header: React.FC<HeaderProps> = ({
         {storageStats && (
           <div className="flex items-center gap-2 bg-zinc-900/80 border border-zinc-800/80 px-3 py-1.5 rounded-lg text-xs text-zinc-300">
             <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
-            <span className="text-zinc-400">Free Space:</span>
+            <span className="text-zinc-400">Free space:</span>
             <span className="font-mono text-emerald-400 font-medium">
               {formatBytes(storageStats.free_space_bytes)}
             </span>
