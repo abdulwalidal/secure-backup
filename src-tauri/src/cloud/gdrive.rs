@@ -1,6 +1,7 @@
 use super::retry::{execute_with_retry, RetryConfig};
 use super::{CloudConnectionStatus, CloudProvider, CloudProviderType};
-use crate::db::{delete_setting, get_setting, set_setting};
+// Secret keys (tokens, client secret) go to the OS credential store; see crate::secrets.
+use crate::secrets::{delete_setting, get_setting, set_setting};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
 use rusqlite::Connection;
@@ -1359,41 +1360,18 @@ fn safe_join(base: &std::path::Path, relative: &str) -> Option<std::path::PathBu
     Some(out)
 }
 
-impl CloudProvider for GoogleDriveProvider {
-    fn provider_type(&self) -> CloudProviderType {
-        CloudProviderType::GoogleDrive
-    }
+/// Parallel uploads to Google Drive: enough to hide per-request latency, few enough to
+/// stay well inside Drive's rate limits.
+const UPLOAD_WORKERS: usize = 4;
 
-    fn get_status(&self, conn: &Connection) -> Result<CloudConnectionStatus, String> {
-        let access_token = get_setting(conn, GDRIVE_SETTING_ACCESS_TOKEN)?;
-        let refresh_token = get_setting(conn, GDRIVE_SETTING_REFRESH_TOKEN)?;
-        let email = get_setting(conn, GDRIVE_SETTING_USER_EMAIL)?;
-
-        let is_connected = access_token.is_some() || refresh_token.is_some();
-
-        Ok(CloudConnectionStatus {
-            provider_type: CloudProviderType::GoogleDrive,
-            name: CloudProviderType::GoogleDrive.display_name().to_string(),
-            is_connected,
-            is_supported: true,
-            account_email: if is_connected { email } else { None },
-            storage_used_bytes: None,
-            storage_total_bytes: None,
-        })
-    }
-
-    fn disconnect(&self, conn: &Connection) -> Result<(), String> {
-        delete_setting(conn, GDRIVE_SETTING_ACCESS_TOKEN)?;
-        delete_setting(conn, GDRIVE_SETTING_REFRESH_TOKEN)?;
-        delete_setting(conn, GDRIVE_SETTING_TOKEN_EXPIRES_AT)?;
-        delete_setting(conn, GDRIVE_SETTING_USER_EMAIL)?;
-        Ok(())
-    }
-
-    fn upload_snapshot(
-        &self,
+impl GoogleDriveProvider {
+    /// Uploads a local snapshot to Google Drive, calling `progress` after every file.
+    /// Up to [`UPLOAD_WORKERS`] files are uploaded at once; all database writes and token
+    /// refreshes stay on the calling thread, because the SQLite connection is not `Sync`.
+    pub fn upload_snapshot_with_progress(
         conn: &Connection,
         snapshot_id: &str,
+        progress: &dyn Fn(super::UploadProgress),
     ) -> Result<super::UploadSummary, String> {
         crate::security::validate_snapshot_id(snapshot_id)?;
 
@@ -1447,6 +1425,25 @@ impl CloudProvider for GoogleDriveProvider {
         let mut cloud_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
 
+        struct UploadJob {
+            relative_path: String,
+            local_path: std::path::PathBuf,
+            cloud_name: String,
+            size: u64,
+        }
+        let mut jobs: Vec<UploadJob> = Vec::new();
+        let local_size = |path: &std::path::Path, fallback: u64| {
+            std::fs::metadata(path).map(|m| m.len()).unwrap_or(fallback)
+        };
+        let mut state = super::UploadProgress {
+            snapshot_id: snapshot_id.to_string(),
+            files_done: 0,
+            files_total: file_records.len(),
+            bytes_done: 0,
+            bytes_total: 0,
+        };
+
+        // 3a. Work out what still needs uploading (already-present files count as done).
         for file in &file_records {
             // Where the payload lives locally, and the opaque name it gets in Drive.
             let (local_path, cloud_name) = if is_encrypted {
@@ -1471,15 +1468,15 @@ impl CloudProvider for GoogleDriveProvider {
                 }
             };
             cloud_names.insert(file.relative_path.clone(), cloud_name.clone());
+            let size = local_size(&local_path, file.size_bytes);
+            state.bytes_total += size;
 
             if let Some(remote_id) = existing_names.get(&cloud_name) {
                 if !file.cloud_synced {
                     crate::db::mark_file_synced(conn, snapshot_id, &file.relative_path, remote_id)?;
                 }
                 files_uploaded += 1;
-                total_bytes_uploaded += std::fs::metadata(&local_path)
-                    .map(|m| m.len())
-                    .unwrap_or(file.size_bytes);
+                total_bytes_uploaded += size;
                 continue;
             }
 
@@ -1490,30 +1487,67 @@ impl CloudProvider for GoogleDriveProvider {
                 ));
                 continue;
             }
-
-            // Refreshes the token when it is close to expiry, so long syncs keep working.
-            access_token = Self::get_valid_access_token(conn)?;
-            match Self::upload_file(
-                &access_token,
-                &snapshot_folder_id,
-                &cloud_name,
-                UploadSource::File(&local_path),
-                "application/octet-stream",
-            ) {
-                Ok(remote_id) => {
-                    crate::db::mark_file_synced(
-                        conn,
-                        snapshot_id,
-                        &file.relative_path,
-                        &remote_id,
-                    )?;
-                    files_uploaded += 1;
-                    total_bytes_uploaded +=
-                        std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
-                }
-                Err(e) => failures.push(format!("{}: {}", file.relative_path, e)),
-            }
+            jobs.push(UploadJob {
+                relative_path: file.relative_path.clone(),
+                local_path,
+                cloud_name,
+                size,
+            });
         }
+        state.files_done = files_uploaded;
+        state.bytes_done = total_bytes_uploaded;
+        progress(state.clone());
+
+        // 3b. Upload the rest, a few files at a time.
+        access_token = Self::get_valid_access_token(conn)?;
+        let shared_token = std::sync::RwLock::new(access_token.clone());
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<String, String>)>();
+        std::thread::scope(|scope| {
+            for _ in 0..UPLOAD_WORKERS.min(jobs.len()) {
+                let tx = tx.clone();
+                let (jobs, next_job, shared_token) = (&jobs, &next_job, &shared_token);
+                let folder_id = snapshot_folder_id.as_str();
+                scope.spawn(move || loop {
+                    let i = next_job.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(job) = jobs.get(i) else { break };
+                    let token = shared_token.read().map(|t| t.clone()).unwrap_or_default();
+                    let res = Self::upload_file(
+                        &token,
+                        folder_id,
+                        &job.cloud_name,
+                        UploadSource::File(&job.local_path),
+                        "application/octet-stream",
+                    );
+                    if tx.send((i, res)).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+
+            for (i, res) in rx {
+                let job = &jobs[i];
+                match res.and_then(|remote_id| {
+                    crate::db::mark_file_synced(conn, snapshot_id, &job.relative_path, &remote_id)
+                }) {
+                    Ok(()) => {
+                        files_uploaded += 1;
+                        total_bytes_uploaded += job.size;
+                    }
+                    Err(e) => failures.push(format!("{}: {}", job.relative_path, e)),
+                }
+                state.files_done = files_uploaded + failures.len();
+                state.bytes_done += job.size;
+                progress(state.clone());
+                // Refreshes the token when it is close to expiry, so long syncs keep working.
+                if let Ok(fresh) = Self::get_valid_access_token(conn) {
+                    if let Ok(mut t) = shared_token.write() {
+                        *t = fresh;
+                    }
+                }
+            }
+        });
 
         if !failures.is_empty() {
             let mut msg = format!(
@@ -1587,6 +1621,46 @@ impl CloudProvider for GoogleDriveProvider {
             vault_folder_id: vault_id,
             snapshot_folder_id,
         })
+    }
+}
+
+impl CloudProvider for GoogleDriveProvider {
+    fn provider_type(&self) -> CloudProviderType {
+        CloudProviderType::GoogleDrive
+    }
+
+    fn get_status(&self, conn: &Connection) -> Result<CloudConnectionStatus, String> {
+        let access_token = get_setting(conn, GDRIVE_SETTING_ACCESS_TOKEN)?;
+        let refresh_token = get_setting(conn, GDRIVE_SETTING_REFRESH_TOKEN)?;
+        let email = get_setting(conn, GDRIVE_SETTING_USER_EMAIL)?;
+
+        let is_connected = access_token.is_some() || refresh_token.is_some();
+
+        Ok(CloudConnectionStatus {
+            provider_type: CloudProviderType::GoogleDrive,
+            name: CloudProviderType::GoogleDrive.display_name().to_string(),
+            is_connected,
+            is_supported: true,
+            account_email: if is_connected { email } else { None },
+            storage_used_bytes: None,
+            storage_total_bytes: None,
+        })
+    }
+
+    fn disconnect(&self, conn: &Connection) -> Result<(), String> {
+        delete_setting(conn, GDRIVE_SETTING_ACCESS_TOKEN)?;
+        delete_setting(conn, GDRIVE_SETTING_REFRESH_TOKEN)?;
+        delete_setting(conn, GDRIVE_SETTING_TOKEN_EXPIRES_AT)?;
+        delete_setting(conn, GDRIVE_SETTING_USER_EMAIL)?;
+        Ok(())
+    }
+
+    fn upload_snapshot(
+        &self,
+        conn: &Connection,
+        snapshot_id: &str,
+    ) -> Result<super::UploadSummary, String> {
+        Self::upload_snapshot_with_progress(conn, snapshot_id, &|_| {})
     }
 
     fn discover_remote_snapshots(

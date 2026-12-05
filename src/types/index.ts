@@ -159,6 +159,17 @@ export interface GoogleDriveConfig {
   source: "custom" | "builtin" | "missing";
   custom_client_id?: string | null;
   has_custom_secret: boolean;
+  /** "keychain" (OS credential store) or "database" (fallback when none is available). */
+  token_storage?: "keychain" | "database";
+}
+
+/** Emitted as the "upload-progress" event while a backup is uploaded to Google Drive. */
+export interface UploadProgress {
+  snapshot_id: string;
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
 }
 
 /** Emitted as the "backup-progress" event while a backup runs. */

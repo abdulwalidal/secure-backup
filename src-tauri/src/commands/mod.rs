@@ -325,11 +325,10 @@ pub fn disconnect_cloud_provider(provider_type: String) -> CommandResult<bool> {
 
 #[tauri::command]
 pub async fn sync_snapshot_to_cloud(
+    app: tauri::AppHandle,
     snapshot_id: String,
     provider_type: String,
 ) -> CommandResult<crate::cloud::UploadSummary> {
-    use crate::cloud::CloudProvider;
-
     let join_handle = tauri::async_runtime::spawn_blocking(move || {
         let conn = match crate::db::get_connection() {
             Ok(c) => c,
@@ -337,8 +336,15 @@ pub async fn sync_snapshot_to_cloud(
         };
 
         if provider_type == "google_drive" || provider_type == "GoogleDrive" {
-            let gdrive = crate::cloud::gdrive::GoogleDriveProvider;
-            gdrive.upload_snapshot(&conn, &snapshot_id)
+            use tauri::Emitter;
+            let report = |p: crate::cloud::UploadProgress| {
+                let _ = app.emit("upload-progress", p);
+            };
+            crate::cloud::gdrive::GoogleDriveProvider::upload_snapshot_with_progress(
+                &conn,
+                &snapshot_id,
+                &report,
+            )
         } else {
             Err(format!("Unsupported cloud provider: {}", provider_type))
         }
@@ -635,6 +641,8 @@ pub struct GoogleDriveConfig {
     /// The custom client ID, if any. Built-in credentials are never sent to the UI.
     pub custom_client_id: Option<String>,
     pub has_custom_secret: bool,
+    /// Where the Google sign-in is kept: "keychain" or "database" (no OS credential store).
+    pub token_storage: crate::secrets::StorageKind,
 }
 
 fn read_gdrive_config(conn: &rusqlite::Connection) -> GoogleDriveConfig {
@@ -644,7 +652,7 @@ fn read_gdrive_config(conn: &rusqlite::Connection) -> GoogleDriveConfig {
     let custom_client_id = crate::db::get_setting(conn, GDRIVE_SETTING_CLIENT_ID)
         .ok()
         .flatten();
-    let has_custom_secret = crate::db::get_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)
+    let has_custom_secret = crate::secrets::get_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)
         .ok()
         .flatten()
         .is_some();
@@ -652,6 +660,7 @@ fn read_gdrive_config(conn: &rusqlite::Connection) -> GoogleDriveConfig {
         source: GoogleDriveProvider::credential_source(conn),
         custom_client_id,
         has_custom_secret,
+        token_storage: crate::secrets::storage_kind(conn),
     }
 }
 
