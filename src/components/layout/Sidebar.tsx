@@ -7,13 +7,11 @@ export type NavTab = "dashboard" | "backups" | "restore" | "settings";
 interface SidebarProps {
   activeTab: NavTab;
   onTabChange: (tab: NavTab) => void;
-  isEncryptedActive?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   onTabChange,
-  isEncryptedActive = true,
 }) => {
   const [version, setVersion] = useState<string | null>(null);
   useEffect(() => {
@@ -86,20 +84,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      {/* Footer / Status */}
-      <div className="pt-4 border-t border-zinc-800/60 space-y-2 px-2">
-        <div className="flex items-center gap-2 text-xs">
-          <span
-            className={`w-2 h-2 rounded-full ${
-              isEncryptedActive
-                ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]"
-                : "bg-amber-500"
-            }`}
-          />
-          <span className="text-zinc-300 font-medium text-[11px]">
-            Encrypted on this device
-          </span>
-        </div>
+      {/* Footer */}
+      <div className="pt-4 border-t border-zinc-800/60 px-2">
         <div className="flex items-center justify-between text-[10px] text-zinc-400">
           <span>Open source · MIT</span>
           {version && (
