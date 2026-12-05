@@ -1,0 +1,207 @@
+name: Release
+
+# Builds installers for every supported platform, gives them clear names, and
+# attaches them (plus SHA256SUMS.txt) to a DRAFT GitHub Release for review.
+#
+#   git tag v0.2.0 && git push origin v0.2.0        -> release "Secure Backup v0.2.0"
+#   git tag v0.2.0-rc.1 && git push origin v0.2.0-rc.1 -> marked as a pre-release
+#
+# Or run it from the Actions tab ("Run workflow"): the tag is v<version from tauri.conf.json>.
+# The tag must match "version" in src-tauri/tauri.conf.json (pre-release suffixes allowed).
+# Google Drive sign-in needs the secrets SB_GDRIVE_CLIENT_ID / SB_GDRIVE_CLIENT_SECRET.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_FILE_PREFIX: Secure-Backup
+
+jobs:
+  prepare:
+    name: Prepare draft release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out tag and version
+        id: meta
+        shell: bash
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then tag="${GITHUB_REF_NAME}"; else tag="v${version}"; fi
+          base="${tag#v}"; base="${base%%-*}"
+          if [ "$base" != "$version" ]; then
+            echo "::error::Tag $tag does not match version $version in src-tauri/tauri.conf.json. Bump the version first."
+            exit 1
+          fi
+          prerelease=false; case "$tag" in *-*) prerelease=true;; esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; assets will be replaced."
+            exit 0
+          fi
+          P="${APP_FILE_PREFIX}-${VER}"
+          cat > notes.md <<NOTES
+          ## Download
+
+          | Platform | File |
+          |---|---|
+          | **Windows 10 / 11** (64-bit) | [\`${P}-windows-x64-setup.exe\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${P}-windows-x64-setup.exe) (recommended) · \`${P}-windows-x64.msi\` (for IT / managed installs) |
+          | **Ubuntu, Debian, Mint, Pop!_OS** (64-bit) | \`${P}-linux-x64.deb\`, install with \`sudo apt install ./${P}-linux-x64.deb\` |
+          | **Fedora, openSUSE, RHEL** (64-bit) | \`${P}-linux-x64.rpm\` |
+          | **Any Linux** (64-bit) | \`${P}-linux-x64.AppImage\`, run \`chmod +x\` on it, then double-click |
+          | **Linux on ARM64** (Raspberry Pi 4/5, ARM laptops) | \`${P}-linux-arm64.deb\` · \`${P}-linux-arm64.rpm\` · \`${P}-linux-arm64.AppImage\` |
+          | **macOS 11+** (Intel and Apple Silicon, preview) | \`${P}-macos-universal.dmg\` |
+
+          > **Windows:** if you see *"Windows protected your PC"*, click **More info → Run anyway**. The installer is not code-signed yet.
+
+          **Verify your download** (optional): compare with \`SHA256SUMS.txt\`, for example \`sha256sum -c SHA256SUMS.txt --ignore-missing\`.
+
+          ## What's new
+
+          See the full list of changes on the [website](https://awstudios.dev/securebackup/changelog). Snapshots made with earlier versions can still be restored.
+          NOTES
+          sed -i 's/^          //' notes.md
+          flags=(--draft --title "Secure Backup ${TAG}" --notes-file notes.md --target "${GITHUB_SHA}")
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          gh release create "$TAG" "${flags[@]}"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            runner: ubuntu-22.04
+            platform: linux
+            arch: x64
+          - name: Linux ARM64
+            runner: ubuntu-22.04-arm
+            platform: linux
+            arch: arm64
+          - name: Windows x64
+            runner: windows-latest
+            platform: windows
+            arch: x64
+          - name: macOS Universal
+            runner: macos-latest
+            platform: macos
+            arch: universal
+            args: --target universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: ${{ matrix.runner }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl wget file patchelf xdg-utils rpm \
+            libssl-dev libxdo-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Check Google OAuth secrets
+        shell: bash
+        env:
+          SB_GDRIVE_CLIENT_ID: ${{ secrets.SB_GDRIVE_CLIENT_ID }}
+        run: |
+          [ -n "$SB_GDRIVE_CLIENT_ID" ] || echo "::warning::SB_GDRIVE_CLIENT_ID is not set; users of this build must add their own Google OAuth client."
+
+      - run: npm ci
+
+      - name: Build installers
+        shell: bash
+        env:
+          SB_GDRIVE_CLIENT_ID: ${{ secrets.SB_GDRIVE_CLIENT_ID }}
+          SB_GDRIVE_CLIENT_SECRET: ${{ secrets.SB_GDRIVE_CLIENT_SECRET }}
+        run: npm run tauri build -- ${{ matrix.args }}
+
+      - name: Rename installers and upload them to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          P="${APP_FILE_PREFIX}-${VER}-${PLATFORM}-${ARCH}"
+          mkdir -p out
+          # find (not bash globstar) so this also works with macOS's bash 3.2.
+          find src-tauri/target -path '*/release/bundle/*' -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.msi' \
+               -o -name '*-setup.exe' -o -name '*.dmg' \) -print0 |
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              *.deb)      cp "$f" "out/${P}.deb" ;;
+              *.rpm)      cp "$f" "out/${P}.rpm" ;;
+              *.AppImage) cp "$f" "out/${P}.AppImage" ;;
+              *.msi)      cp "$f" "out/${P}.msi" ;;
+              *-setup.exe) cp "$f" "out/${P}-setup.exe" ;;
+              *.dmg)      cp "$f" "out/${P}.dmg" ;;
+            esac
+          done
+          ls -la out
+          [ -n "$(ls -A out)" ] || { echo "::error::No installers were produced."; exit 1; }
+          gh release upload "$TAG" out/* --clobber
+
+  checksums:
+    name: Checksums
+    needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir dl && cd dl
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "${APP_FILE_PREFIX}-*"
+          sha256sum ${APP_FILE_PREFIX}-* | tee SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
