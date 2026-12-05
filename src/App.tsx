@@ -9,26 +9,27 @@ import { BackupHistoryView } from "./components/backups/BackupHistoryView";
 import { RestoreView } from "./components/restore/RestoreView";
 import { SettingsView } from "./components/settings/SettingsView";
 import { tauriApi } from "./services/tauri";
-import type { StorageStats, DatabaseStats } from "./types";
 
 const MainApp: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
-  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
-  const [dbStats, setDbStats] = useState<DatabaseStats | null>(null);
+  // undefined while loading, null when there are no backups yet
+  const [lastBackupAt, setLastBackupAt] = useState<string | null | undefined>(undefined);
   const [restoreInitialSnapshotId, setRestoreInitialSnapshotId] = useState<string | undefined>(
     undefined
   );
 
   const loadGlobalStats = useCallback(async () => {
     try {
-      const [storage, db] = await Promise.all([
-        tauriApi.getStorageStats().catch(() => null),
-        tauriApi.getDatabaseStats().catch(() => null),
-      ]);
-      if (storage) setStorageStats(storage);
-      if (db) setDbStats(db);
+      const history = await tauriApi.getBackupHistory();
+      let newest: string | null = null;
+      for (const s of Array.isArray(history) ? history : []) {
+        const t = new Date(s.created_at).getTime();
+        if (!isNaN(t) && (newest === null || t > new Date(newest).getTime())) newest = s.created_at;
+      }
+      setLastBackupAt(newest);
     } catch (e: unknown) {
-      console.warn("Could not load stats on launch", e);
+      console.warn("Could not load backup history", e);
+      setLastBackupAt(null);
     }
   }, []);
 
@@ -82,9 +83,9 @@ const MainApp: React.FC = () => {
         <Header
           title={titles[activeTab].title}
           subtitle={titles[activeTab].subtitle}
-          storageStats={storageStats}
-          dbStats={dbStats}
+          lastBackupAt={lastBackupAt}
           onOpenSettings={() => setActiveTab("settings")}
+          onBackUpNow={() => setActiveTab("dashboard")}
         />
         <main className="flex-1 overflow-y-auto p-8 relative">
           <div className="max-w-6xl mx-auto h-full">

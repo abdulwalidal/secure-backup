@@ -11,9 +11,9 @@ pub mod security;
 use commands::{
     connect_google_drive, delete_backup_snapshot, disconnect_cloud_provider,
     discover_cloud_snapshots, get_backup_history, get_cloud_providers, get_database_snapshot_files,
-    get_database_snapshots, get_database_stats, get_gdrive_config, get_storage_stats,
-    inspect_folder, rebuild_database_from_cloud, restore_snapshot, set_gdrive_credentials,
-    start_local_backup, sync_snapshot_to_cloud,
+    get_database_snapshots, get_gdrive_config, get_storage_stats, inspect_folder,
+    rebuild_database_from_cloud, restore_snapshot, set_gdrive_credentials, start_local_backup,
+    sync_snapshot_to_cloud,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -41,7 +41,6 @@ pub fn run() {
             delete_backup_snapshot,
             get_database_snapshots,
             get_database_snapshot_files,
-            get_database_stats,
             get_storage_stats,
             get_cloud_providers,
             connect_google_drive,

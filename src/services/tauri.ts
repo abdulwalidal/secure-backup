@@ -10,7 +10,6 @@ import type {
   RestoreResult,
   DatabaseSnapshot,
   DatabaseSnapshotFile,
-  DatabaseStats,
   BackupOptions,
   RestoreOptions,
   CommandResult,
@@ -135,20 +134,9 @@ export const tauriApi = {
     });
   },
 
-  // Storage and Database stats
+  // Storage stats
   async getStorageStats(): Promise<StorageStats> {
     return invokeCommand<StorageStats>("get_storage_stats");
-  },
-
-  async getDatabaseStats(): Promise<DatabaseStats> {
-    const stats = await invokeCommand<DatabaseStats>("get_database_stats");
-    return {
-      total_snapshots: stats.total_snapshots ?? 0,
-      total_files:
-        stats.total_files ?? stats.total_files_indexed ?? 0,
-      total_bytes:
-        stats.total_bytes ?? stats.total_bytes_backed_up ?? 0,
-    };
   },
 
   // Cloud operations
@@ -226,6 +214,26 @@ export function formatBytes(bytes?: number | null): string {
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   if (i < 0 || i >= sizes.length) return `${bytes} B`;
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+}
+
+/** "just now", "5 minutes ago", "yesterday", "3 days ago"... */
+export function formatRelative(isoDate?: string | null, now: number = Date.now()): string {
+  if (!isoDate) return "never";
+  const t = new Date(isoDate).getTime();
+  if (isNaN(t)) return "unknown";
+  const s = Math.max(0, Math.round((now - t) / 1000));
+  if (s < 60) return "just now";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} minute${m === 1 ? "" : "s"} ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} hour${h === 1 ? "" : "s"} ago`;
+  const d = Math.round(h / 24);
+  if (d === 1) return "yesterday";
+  if (d < 30) return `${d} days ago`;
+  const mo = Math.round(d / 30);
+  if (mo < 12) return `${mo} month${mo === 1 ? "" : "s"} ago`;
+  const y = Math.round(d / 365);
+  return `${y} year${y === 1 ? "" : "s"} ago`;
 }
 
 export function formatDate(isoDate?: string | null): string {

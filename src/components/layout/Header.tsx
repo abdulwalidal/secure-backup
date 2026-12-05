@@ -1,25 +1,31 @@
 import React from "react";
-import { HardDrive, Database, Cloud, CloudOff } from "lucide-react";
+import { Cloud, CloudOff, History, AlertTriangle } from "lucide-react";
 import { useGoogleDrive } from "../common/GoogleDrive";
-import type { StorageStats, DatabaseStats } from "../../types";
-import { formatBytes } from "../../services/tauri";
+import { formatDate, formatRelative } from "../../services/tauri";
+
+/** After this many days without a backup, the header nudges the user. */
+const STALE_AFTER_DAYS = 7;
 
 interface HeaderProps {
   title: string;
   subtitle: string;
-  storageStats?: StorageStats | null;
-  dbStats?: DatabaseStats | null;
+  /** ISO time of the newest backup; null when there are none; undefined while loading. */
+  lastBackupAt?: string | null;
   onOpenSettings?: () => void;
+  onBackUpNow?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   title,
   subtitle,
-  storageStats,
-  dbStats,
+  lastBackupAt,
   onOpenSettings,
+  onBackUpNow,
 }) => {
   const drive = useGoogleDrive();
+  const ageDays =
+    lastBackupAt ? (Date.now() - new Date(lastBackupAt).getTime()) / 86_400_000 : Infinity;
+  const stale = lastBackupAt !== undefined && ageDays > STALE_AFTER_DAYS;
   return (
     <header className="h-18 px-8 border-b border-zinc-800 bg-zinc-950 flex items-center justify-between shrink-0 select-none">
       <div>
@@ -30,28 +36,20 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       <div className="flex items-center gap-3">
-        {dbStats && (
-          <div className="flex items-center gap-2 bg-zinc-900/80 border border-zinc-800/80 px-3 py-1.5 rounded-lg text-xs text-zinc-300">
-            <Database className="w-3.5 h-3.5 text-blue-400" />
-            <span className="text-zinc-400">Backups:</span>
-            <span className="font-semibold text-zinc-200">
-              {dbStats.total_snapshots ?? 0}
-            </span>
-            <span className="text-zinc-600">|</span>
-            <span className="font-mono text-zinc-300">
-              {formatBytes(dbStats.total_bytes ?? dbStats.total_bytes_backed_up ?? 0)}
-            </span>
-          </div>
-        )}
-
-        {storageStats && (
-          <div className="flex items-center gap-2 bg-zinc-900/80 border border-zinc-800/80 px-3 py-1.5 rounded-lg text-xs text-zinc-300">
-            <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
-            <span className="text-zinc-400">Free space:</span>
-            <span className="font-mono text-emerald-400 font-medium">
-              {formatBytes(storageStats.free_space_bytes)}
-            </span>
-          </div>
+        {lastBackupAt !== undefined && (
+          <button
+            type="button"
+            onClick={onBackUpNow}
+            title={lastBackupAt ? `Last backup: ${formatDate(lastBackupAt)}` : "Make your first backup"}
+            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs border cursor-pointer transition-colors ${
+              stale
+                ? "bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/15"
+                : "bg-zinc-900/80 border-zinc-800/80 text-zinc-300 hover:border-zinc-700"
+            }`}
+          >
+            {stale ? <AlertTriangle className="w-3.5 h-3.5" /> : <History className="w-3.5 h-3.5 text-blue-400" />}
+            <span>{lastBackupAt ? `Last backup: ${formatRelative(lastBackupAt)}` : "No backups yet"}</span>
+          </button>
         )}
         {drive.loaded && (
           <button

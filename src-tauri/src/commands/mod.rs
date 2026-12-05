@@ -235,33 +235,6 @@ pub fn get_database_snapshot_files(
 }
 
 #[tauri::command]
-pub fn get_database_stats() -> CommandResult<crate::models::DbStats> {
-    let conn = match crate::db::get_connection() {
-        Ok(c) => c,
-        Err(e) => {
-            return CommandResult {
-                success: false,
-                data: None,
-                error: Some(e),
-            }
-        }
-    };
-
-    match crate::db::get_db_stats(&conn) {
-        Ok(stats) => CommandResult {
-            success: true,
-            data: Some(stats),
-            error: None,
-        },
-        Err(e) => CommandResult {
-            success: false,
-            data: None,
-            error: Some(e),
-        },
-    }
-}
-
-#[tauri::command]
 pub fn get_cloud_providers() -> CommandResult<Vec<crate::cloud::CloudConnectionStatus>> {
     let conn = match crate::db::get_connection() {
         Ok(c) => c,

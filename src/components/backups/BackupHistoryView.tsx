@@ -429,17 +429,13 @@ export const BackupHistoryView: React.FC<BackupHistoryViewProps> = ({
                         <span className="font-mono text-zinc-400">
                           {formatBytes(f.size_bytes)}
                         </span>
-                        <span>•</span>
-                        <span className="font-mono truncate select-all max-w-[200px]">
-                          SHA: {f.sha256_hash.substring(0, 16)}...
-                        </span>
                       </div>
                     </div>
 
                     <button
                       onClick={() => handleCopy(f.sha256_hash)}
                       className="text-zinc-500 hover:text-zinc-300 p-1 cursor-pointer shrink-0"
-                      title="Copy file fingerprint (SHA-256)"
+                      title={`Copy file fingerprint (SHA-256: ${f.sha256_hash.substring(0, 16)}…)`}
                     >
                       {copiedId === f.sha256_hash ? (
                         <Check className="w-3.5 h-3.5 text-emerald-400" />
