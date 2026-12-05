@@ -1,6 +1,7 @@
 use super::retry::{execute_with_retry, RetryConfig};
 use super::{CloudConnectionStatus, CloudProvider, CloudProviderType};
-use crate::db::{delete_setting, get_setting, set_setting};
+// Secret keys (tokens, client secret) go to the OS credential store; see crate::secrets.
+use crate::secrets::{delete_setting, get_setting, set_setting};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
 use rusqlite::Connection;
