@@ -325,11 +325,10 @@ pub fn disconnect_cloud_provider(provider_type: String) -> CommandResult<bool> {
 
 #[tauri::command]
 pub async fn sync_snapshot_to_cloud(
+    app: tauri::AppHandle,
     snapshot_id: String,
     provider_type: String,
 ) -> CommandResult<crate::cloud::UploadSummary> {
-    use crate::cloud::CloudProvider;
-
     let join_handle = tauri::async_runtime::spawn_blocking(move || {
         let conn = match crate::db::get_connection() {
             Ok(c) => c,
@@ -337,8 +336,15 @@ pub async fn sync_snapshot_to_cloud(
         };
 
         if provider_type == "google_drive" || provider_type == "GoogleDrive" {
-            let gdrive = crate::cloud::gdrive::GoogleDriveProvider;
-            gdrive.upload_snapshot(&conn, &snapshot_id)
+            use tauri::Emitter;
+            let report = |p: crate::cloud::UploadProgress| {
+                let _ = app.emit("upload-progress", p);
+            };
+            crate::cloud::gdrive::GoogleDriveProvider::upload_snapshot_with_progress(
+                &conn,
+                &snapshot_id,
+                &report,
+            )
         } else {
             Err(format!("Unsupported cloud provider: {}", provider_type))
         }

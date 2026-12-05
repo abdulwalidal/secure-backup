@@ -161,6 +161,15 @@ export interface GoogleDriveConfig {
   has_custom_secret: boolean;
 }
 
+/** Emitted as the "upload-progress" event while a backup is uploaded to Google Drive. */
+export interface UploadProgress {
+  snapshot_id: string;
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+}
+
 /** Emitted as the "backup-progress" event while a backup runs. */
 export interface BackupProgress {
   files_done: number;

@@ -20,7 +20,13 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { tauriApi, formatBytes } from "../../services/tauri";
-import type { FolderInfo, BackupResult, UploadSummary, BackupProgress } from "../../types";
+import type {
+  FolderInfo,
+  BackupResult,
+  UploadSummary,
+  BackupProgress,
+  UploadProgress,
+} from "../../types";
 import { useToast } from "../common/Toast";
 import { useGoogleDrive, ConnectGoogleDriveButton } from "../common/GoogleDrive";
 
@@ -85,6 +91,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   const [isUploading, setIsUploading] = useState(false);
   const [uploadSummary, setUploadSummary] = useState<UploadSummary | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
 
   const strength = passwordStrength(password);
   const passwordsMatch = password.length > 0 && password === confirmPassword;
@@ -93,12 +100,21 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
   // Live progress from the backup engine.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let unlistenUpload: (() => void) | undefined;
     listen<BackupProgress>("backup-progress", (e) => setProgress(e.payload))
       .then((fn) => {
         unlisten = fn;
       })
       .catch(() => {});
-    return () => unlisten?.();
+    listen<UploadProgress>("upload-progress", (e) => setUploadProgress(e.payload))
+      .then((fn) => {
+        unlistenUpload = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+      unlistenUpload?.();
+    };
   }, []);
 
   // Preview: re-count whenever the folder or the skip list changes, so it matches the backup.
@@ -165,6 +181,7 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
     }
     setIsUploading(true);
     setUploadError(null);
+    setUploadProgress(null);
     try {
       const summary = await tauriApi.syncSnapshotToCloud(backupId, "google_drive");
       setUploadSummary(summary);
@@ -636,9 +653,32 @@ export const DashboardView: React.FC<{ onBackupCompleted?: () => void }> = ({
 
           {/* Google Drive status for this backup */}
           {isUploading ? (
-            <div className="p-3 bg-indigo-950/40 border border-indigo-500/40 rounded-xl flex items-center gap-3 text-xs text-indigo-200">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              Uploading to Google Drive… this can take a while for large folders.
+            <div className="p-3 bg-indigo-950/40 border border-indigo-500/40 rounded-xl space-y-2 text-xs text-indigo-200">
+              <div className="flex items-center justify-between gap-3">
+                <span className="flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Uploading to Google Drive…
+                </span>
+                {uploadProgress && uploadProgress.files_total > 0 && (
+                  <span className="text-indigo-300">
+                    {uploadProgress.files_done.toLocaleString()} of{" "}
+                    {uploadProgress.files_total.toLocaleString()} files ·{" "}
+                    {formatBytes(uploadProgress.bytes_done)} of {formatBytes(uploadProgress.bytes_total)}
+                  </span>
+                )}
+              </div>
+              <div className="h-1.5 w-full bg-indigo-950 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-indigo-400 rounded-full transition-all duration-200"
+                  style={{
+                    width: `${
+                      uploadProgress && uploadProgress.bytes_total > 0
+                        ? Math.min(100, Math.round((uploadProgress.bytes_done / uploadProgress.bytes_total) * 100))
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
             </div>
           ) : uploadSummary ? (
             <div className="p-3 bg-emerald-950/30 border border-emerald-500/40 rounded-xl flex items-center gap-3 text-xs text-emerald-300">

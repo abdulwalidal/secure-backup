@@ -34,6 +34,16 @@ pub struct CloudConnectionStatus {
     pub storage_total_bytes: Option<u64>,
 }
 
+/// Progress of a running upload, emitted as the `upload-progress` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadProgress {
+    pub snapshot_id: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadSummary {
     pub snapshot_id: String,
