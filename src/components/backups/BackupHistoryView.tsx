@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Search,
   Lock,
@@ -16,7 +17,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { tauriApi, formatBytes, formatDate } from "../../services/tauri";
-import type { DatabaseSnapshot, DatabaseSnapshotFile } from "../../types";
+import type { DatabaseSnapshot, DatabaseSnapshotFile, UploadProgress } from "../../types";
 import { useToast } from "../common/Toast";
 
 interface BackupHistoryViewProps {
@@ -47,6 +48,20 @@ export const BackupHistoryView: React.FC<BackupHistoryViewProps> = ({
 
   // Cloud sync state
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<UploadProgress>("upload-progress", (e) => {
+      const p = e.payload;
+      setUploadPct(p.bytes_total > 0 ? Math.min(100, Math.round((p.bytes_done / p.bytes_total) * 100)) : 0);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, []);
 
   const handleSyncToCloud = async (snapshot: DatabaseSnapshot) => {
     if (snapshot.status === "cloud_only") {
@@ -61,6 +76,7 @@ export const BackupHistoryView: React.FC<BackupHistoryViewProps> = ({
       if (!ok) return;
     }
     setSyncingId(snapshot.id);
+    setUploadPct(null);
     try {
       const summary = await tauriApi.syncSnapshotToCloud(
         snapshot.id,
@@ -316,7 +332,7 @@ export const BackupHistoryView: React.FC<BackupHistoryViewProps> = ({
                   )}
                   <span>
                     {syncingId === snapshot.id
-                      ? "Uploading…"
+                      ? `Uploading${uploadPct !== null ? ` ${uploadPct}%` : "…"}`
                       : snapshot.cloud_synced
                       ? "Upload again"
                       : "Upload to Drive"}
