@@ -131,6 +131,7 @@ export const tauriApi = {
       passphrase: options.passphrase || null,
       sourceType: options.source_type,
       conflictPolicy: options.conflict_policy || "skip",
+      onlyPaths: options.only_paths ?? null,
     });
   },
 
