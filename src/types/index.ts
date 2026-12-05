@@ -139,6 +139,8 @@ export interface RestoreOptions {
   passphrase?: string;
   source_type: RestoreSourceType;
   conflict_policy?: ConflictPolicy;
+  /** Restore only these relative paths; omit to restore everything. */
+  only_paths?: string[];
 }
 
 export type RestoreSourceType = "local" | "google_drive";

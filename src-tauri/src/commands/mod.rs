@@ -449,6 +449,7 @@ pub async fn restore_snapshot(
     passphrase: Option<String>,
     conflict_policy: Option<String>,
     source_type: Option<String>,
+    only_paths: Option<Vec<String>>,
 ) -> CommandResult<crate::restore::RestoreResult> {
     use crate::restore::{
         restore_cloud_snapshot, restore_local_snapshot, ConflictPolicy, RestoreOptions,
@@ -526,6 +527,7 @@ pub async fn restore_snapshot(
             destination_dir: &dest_path,
             passphrase: passphrase.as_deref().filter(|s| !s.trim().is_empty()),
             conflict_policy: policy,
+            only_paths: only_paths.as_deref(),
         };
 
         // 4. Validate that snapshot source is supported and available

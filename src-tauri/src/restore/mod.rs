@@ -95,6 +95,38 @@ pub struct RestoreOptions<'a> {
     pub destination_dir: &'a Path,
     pub passphrase: Option<&'a str>,
     pub conflict_policy: ConflictPolicy,
+    /// Restore only these files (relative paths as listed in the manifest).
+    /// `None` restores everything.
+    pub only_paths: Option<&'a [String]>,
+}
+
+/// The manifest entries to restore: all of them, or exactly the requested ones.
+/// An empty selection or a path that is not in the backup is an error, so a typo
+/// never silently restores nothing.
+pub fn select_files<'m>(
+    manifest: &'m BackupManifest,
+    only_paths: Option<&[String]>,
+) -> Result<Vec<&'m FileMetadata>, String> {
+    let Some(wanted) = only_paths else {
+        return Ok(manifest.files.iter().collect());
+    };
+    if wanted.is_empty() {
+        return Err("No files were selected to restore.".to_string());
+    }
+    let wanted: std::collections::HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let known: std::collections::HashSet<&str> = manifest
+        .files
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    if let Some(missing) = wanted.iter().find(|p| !known.contains(**p)) {
+        return Err(format!("'{}' is not in this backup.", missing));
+    }
+    Ok(manifest
+        .files
+        .iter()
+        .filter(|f| wanted.contains(f.relative_path.as_str()))
+        .collect())
 }
 
 /// Validates a relative file path against directory traversal attacks and resolves
@@ -738,11 +770,12 @@ pub fn restore_local_snapshot(
         options.passphrase.is_some(),
     )?;
 
+    let selected = select_files(&manifest, options.only_paths)?;
     let mut tally = RestoreTally::new();
     let mut cached_key: Option<CachedKey> = None;
     let data_dir = snapshot_dir.join("data");
 
-    for file_meta in &manifest.files {
+    for file_meta in selected.iter().copied() {
         let dest_path = match validate_and_resolve_destination(
             options.destination_dir,
             &file_meta.relative_path,
@@ -825,7 +858,7 @@ pub fn restore_local_snapshot(
         snapshot_id,
         options,
         RestoreSource::Local,
-        manifest.files.len(),
+        selected.len(),
         start_time,
     ))
 }
@@ -894,10 +927,11 @@ pub fn restore_cloud_snapshot(
         options.passphrase.is_some(),
     )?;
 
+    let selected = select_files(&manifest, options.only_paths)?;
     let mut tally = RestoreTally::new();
     let mut cached_key: Option<CachedKey> = None;
 
-    for file_meta in &manifest.files {
+    for file_meta in selected.iter().copied() {
         let dest_path = match validate_and_resolve_destination(
             options.destination_dir,
             &file_meta.relative_path,
@@ -1026,7 +1060,7 @@ pub fn restore_cloud_snapshot(
         snapshot_id,
         options,
         RestoreSource::GoogleDrive,
-        manifest.files.len(),
+        selected.len(),
         start_time,
     ))
 }
