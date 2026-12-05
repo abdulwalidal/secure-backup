@@ -641,6 +641,8 @@ pub struct GoogleDriveConfig {
     /// The custom client ID, if any. Built-in credentials are never sent to the UI.
     pub custom_client_id: Option<String>,
     pub has_custom_secret: bool,
+    /// Where the Google sign-in is kept: "keychain" or "database" (no OS credential store).
+    pub token_storage: crate::secrets::StorageKind,
 }
 
 fn read_gdrive_config(conn: &rusqlite::Connection) -> GoogleDriveConfig {
@@ -650,7 +652,7 @@ fn read_gdrive_config(conn: &rusqlite::Connection) -> GoogleDriveConfig {
     let custom_client_id = crate::db::get_setting(conn, GDRIVE_SETTING_CLIENT_ID)
         .ok()
         .flatten();
-    let has_custom_secret = crate::db::get_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)
+    let has_custom_secret = crate::secrets::get_setting(conn, GDRIVE_SETTING_CLIENT_SECRET)
         .ok()
         .flatten()
         .is_some();
@@ -658,6 +660,7 @@ fn read_gdrive_config(conn: &rusqlite::Connection) -> GoogleDriveConfig {
         source: GoogleDriveProvider::credential_source(conn),
         custom_client_id,
         has_custom_secret,
+        token_storage: crate::secrets::storage_kind(conn),
     }
 }
 
