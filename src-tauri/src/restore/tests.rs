@@ -506,6 +506,7 @@ fn test_complete_end_to_end_local_snapshot_restore() {
         destination_dir: &dest_dir,
         passphrase: Some(passphrase),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
 
     let restore_result = restore_local_snapshot(&backup_result.backup_id, &options).unwrap();
@@ -535,6 +536,7 @@ fn test_missing_source_file_and_missing_snapshot() {
         destination_dir: &dest_dir,
         passphrase: Some("some-pass"),
         conflict_policy: ConflictPolicy::Skip,
+        only_paths: None,
     };
 
     // 1. Non-existent snapshot ID fails gracefully
@@ -561,6 +563,7 @@ fn test_missing_source_file_and_missing_snapshot() {
         destination_dir: &dest_dir,
         passphrase: Some("pass"),
         conflict_policy: ConflictPolicy::Skip,
+        only_paths: None,
     };
 
     let restore_result =
@@ -601,6 +604,7 @@ fn test_restore_encrypted_manifest_success_and_wrong_passphrase() {
         destination_dir: &dest_dir,
         passphrase: Some("completely-wrong-password"),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
     let wrong_res = restore_local_snapshot(&backup_res.backup_id, &wrong_options);
     assert!(wrong_res.is_err());
@@ -614,6 +618,7 @@ fn test_restore_encrypted_manifest_success_and_wrong_passphrase() {
         destination_dir: &dest_dir,
         passphrase: None,
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
     let no_pass_res = restore_local_snapshot(&backup_res.backup_id, &no_pass_options);
     assert!(no_pass_res.is_err());
@@ -623,6 +628,7 @@ fn test_restore_encrypted_manifest_success_and_wrong_passphrase() {
         destination_dir: &dest_dir,
         passphrase: Some(pw),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
     let restore_res = restore_local_snapshot(&backup_res.backup_id, &correct_options).unwrap();
     assert_eq!(restore_res.files_restored, 1);
@@ -658,6 +664,7 @@ fn test_restore_encrypted_manifest_tampering() {
         destination_dir: &dest_dir,
         passphrase: Some(pw),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
 
     let res = restore_local_snapshot(&backup_res.backup_id, &options);
@@ -692,6 +699,7 @@ fn test_restore_manifest_substitution_attack_detected() {
         destination_dir: &dest_dir,
         passphrase: Some(pw),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
 
     // Attempting to restore backup2 with backup1's substituted manifest must fail
@@ -757,6 +765,7 @@ fn test_restore_legacy_plaintext_manifest_backward_compatibility() {
         destination_dir: &dest_dir,
         passphrase: Some(pw),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
 
     let restore_res = restore_local_snapshot(snap_id, &options).unwrap();
@@ -838,6 +847,7 @@ fn test_malicious_stored_filename_in_manifest_rejected_at_restore() {
         destination_dir: &dest_dir,
         passphrase: Some(pw),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
 
     let res = restore_local_snapshot(&backup_res.backup_id, &options).unwrap();
@@ -921,6 +931,7 @@ fn test_complete_legacy_backup_with_nested_structure_restore() {
         destination_dir: &dest_dir,
         passphrase: Some(pw),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
 
     let restore_res = restore_local_snapshot(snap_id, &options).unwrap();
@@ -982,6 +993,7 @@ fn test_opaque_end_to_end_restore_with_deep_hierarchy_and_duplicate_names() {
         destination_dir: &dest_dir,
         passphrase: Some(pw),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
 
     let restore_res = restore_local_snapshot(&backup_res.backup_id, &options).unwrap();
@@ -1174,6 +1186,7 @@ fn test_restore_rejects_snapshot_id_outside_vault() {
         destination_dir: &dest,
         passphrase: None,
         conflict_policy: ConflictPolicy::Skip,
+        only_paths: None,
     };
     for id in ["../outside", "/tmp", "..", "a/../../b"] {
         assert!(restore_local_snapshot(id, &opts).is_err(), "{}", id);
@@ -1199,6 +1212,7 @@ fn test_rename_policy_is_accepted_and_keeps_both_files() {
         destination_dir: &dest,
         passphrase: Some("rename-pw"),
         conflict_policy: ConflictPolicy::Rename,
+        only_paths: None,
     };
     let res = restore_local_snapshot(&backup.backup_id, &opts).unwrap();
     assert_eq!(res.files_restored, 1);
@@ -1239,6 +1253,7 @@ fn test_plaintext_manifest_downgrade_of_encrypted_snapshot_is_rejected() {
         destination_dir: &dest,
         passphrase: Some("correct horse"),
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
     let err = restore_local_snapshot(&backup.backup_id, &with_pw).unwrap_err();
     assert!(err.contains("tampered"), "{}", err);
@@ -1247,6 +1262,7 @@ fn test_plaintext_manifest_downgrade_of_encrypted_snapshot_is_rejected() {
         destination_dir: &dest,
         passphrase: None,
         conflict_policy: ConflictPolicy::Overwrite,
+        only_paths: None,
     };
     assert!(restore_local_snapshot(&backup.backup_id, &without_pw).is_err());
     assert!(!dest.join("notes.txt").exists());
@@ -1313,6 +1329,7 @@ fn test_multi_chunk_encrypted_backup_roundtrip_and_passphrase_check() {
         destination_dir: &dest,
         passphrase: Some("chunky-pw"),
         conflict_policy: ConflictPolicy::Skip,
+        only_paths: None,
     };
     let res = restore_local_snapshot(&backup.backup_id, &opts).unwrap();
     assert_eq!(res.files_restored, 2, "{:?}", res.items);
@@ -1329,4 +1346,75 @@ fn test_multi_chunk_encrypted_backup_roundtrip_and_passphrase_check() {
     let _ = crate::backup::delete_local_backup(&backup.backup_id);
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&dest);
+}
+
+#[test]
+fn test_restore_only_selected_files() {
+    let src = create_temp_dest_dir("selected_src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("keep.txt"), b"wanted").unwrap();
+    fs::write(src.join("other.txt"), b"not wanted").unwrap();
+    fs::write(src.join("sub").join("deep.txt"), b"also wanted").unwrap();
+
+    for passphrase in [Some("selected-pass"), None] {
+        let backup = crate::backup::create_local_backup(&src, passphrase).unwrap();
+        let dest = create_temp_dest_dir("selected_dest");
+        let wanted = vec!["keep.txt".to_string(), "sub/deep.txt".to_string()];
+        let options = RestoreOptions {
+            destination_dir: &dest,
+            passphrase,
+            conflict_policy: ConflictPolicy::Skip,
+            only_paths: Some(&wanted),
+        };
+        let res = restore_local_snapshot(&backup.backup_id, &options).unwrap();
+
+        assert_eq!(res.total_files, 2);
+        assert_eq!(res.files_restored, 2);
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"wanted");
+        assert_eq!(
+            fs::read(dest.join("sub").join("deep.txt")).unwrap(),
+            b"also wanted"
+        );
+        assert!(
+            !dest.join("other.txt").exists(),
+            "unselected file must not be restored"
+        );
+
+        let _ = fs::remove_dir_all(&dest);
+        crate::backup::delete_local_backup(&backup.backup_id).unwrap();
+    }
+    let _ = fs::remove_dir_all(&src);
+}
+
+#[test]
+fn test_restore_selection_rejects_unknown_or_empty() {
+    let src = create_temp_dest_dir("selected_bad_src");
+    fs::write(src.join("a.txt"), b"a").unwrap();
+    let backup = crate::backup::create_local_backup(&src, None).unwrap();
+    let dest = create_temp_dest_dir("selected_bad_dest");
+
+    let unknown = vec!["../etc/passwd".to_string()];
+    let empty: Vec<String> = Vec::new();
+    for (sel, expected) in [
+        (&unknown, "is not in this backup"),
+        (&empty, "No files were selected"),
+    ] {
+        let options = RestoreOptions {
+            destination_dir: &dest,
+            passphrase: None,
+            conflict_policy: ConflictPolicy::Skip,
+            only_paths: Some(sel),
+        };
+        let err = restore_local_snapshot(&backup.backup_id, &options).unwrap_err();
+        assert!(err.contains(expected), "unexpected error: {}", err);
+    }
+    assert_eq!(
+        fs::read_dir(&dest).unwrap().count(),
+        0,
+        "nothing may be written"
+    );
+
+    let _ = fs::remove_dir_all(&dest);
+    let _ = fs::remove_dir_all(&src);
+    crate::backup::delete_local_backup(&backup.backup_id).unwrap();
 }
