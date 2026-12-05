@@ -201,6 +201,12 @@ export const SettingsView: React.FC<{ onSettingsUpdated?: () => void }> = ({
           Encrypted backups are uploaded to a <span className="text-zinc-300">Secure Backup Vault</span>{" "}
           folder in your Drive. The app can only see files it created there.
         </p>
+        {drive.connected && drive.config?.token_storage === "database" && (
+          <p className="text-[11px] text-amber-300 leading-relaxed">
+            This computer has no system keychain (such as GNOME Keyring or KWallet), so your Google
+            sign-in is stored in the app's own database instead. Install a keyring for better protection.
+          </p>
+        )}
 
         {drive.connected && (
           <div className="flex items-center justify-between gap-4 p-4 bg-zinc-950/60 rounded-xl border border-zinc-800/80">

@@ -42,6 +42,17 @@ open = "5"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 
+# OS credential store for Google tokens: Windows Credential Manager, macOS Keychain,
+# and the Secret Service (GNOME Keyring / KWallet) on Linux via pure-Rust D-Bus.
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

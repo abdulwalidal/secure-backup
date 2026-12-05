@@ -6,6 +6,7 @@ pub mod encryption;
 pub mod hashing;
 pub mod models;
 pub mod restore;
+pub mod secrets;
 pub mod security;
 
 use commands::{
